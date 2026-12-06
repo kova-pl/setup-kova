@@ -1,4 +1,4 @@
-import { KOVA_ERROR_CODES, KovaError } from './platform.mjs';
+import { KOVA_ERROR_CODES, KOVA_PLATFORMS, KovaError } from './platform.mjs';
 
 /** Maximum accepted release manifest size, in bytes. */
 export const KOVA_MANIFEST_MAX_BYTES = 1024 * 1024;
@@ -8,6 +8,17 @@ export const KOVA_SHA256SUMS_MAX_BYTES = 256 * 1024;
 
 /** Prefix for every signed Kova release archive. */
 export const KOVA_ARCHIVE_PREFIX = 'kova-v';
+
+const SEMVER_NUMBER = '(?:0|[1-9][0-9]*)';
+const SEMVER_PRERELEASE_IDENTIFIER = '(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)';
+const SEMVER_PRERELEASE = `${SEMVER_PRERELEASE_IDENTIFIER}(?:\\.${SEMVER_PRERELEASE_IDENTIFIER})*`;
+const SEMVER_BUILD = `[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*`;
+const EXACT_SEMVER_PATTERN = new RegExp(
+  `^${SEMVER_NUMBER}\\.${SEMVER_NUMBER}\\.${SEMVER_NUMBER}(?:-${SEMVER_PRERELEASE})?(?:\\+${SEMVER_BUILD})?$`,
+);
+const WILDCARD_VERSION_PATTERN = new RegExp(
+  `^(?:${SEMVER_NUMBER}\\.${SEMVER_NUMBER}\\.x|${SEMVER_NUMBER}\\.${SEMVER_NUMBER}\\.${SEMVER_NUMBER}\\.x|${SEMVER_NUMBER}\\.${SEMVER_NUMBER})$`,
+);
 
 /**
  * @typedef {object} KovaReleaseAsset
@@ -53,11 +64,11 @@ export function parseKovaVersion(value) {
     return Object.freeze({ value: selector, floating: true, kind: selector });
   }
 
-  if (/^[0-9]+\.[0-9]+\.[0-9]+$/.test(selector)) {
+  if (EXACT_SEMVER_PATTERN.test(selector)) {
     return Object.freeze({ value: selector, floating: false, kind: 'exact' });
   }
 
-  if (/^(?:[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+|[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\.x|[0-9]+\.[0-9]+\.x)$/.test(selector)) {
+  if (WILDCARD_VERSION_PATTERN.test(selector)) {
     return Object.freeze({ value: selector, floating: true, kind: 'wildcard' });
   }
 
@@ -197,6 +208,14 @@ export function resolveKovaReleaseManifest(input, target, checksums) {
     throw new KovaError(KOVA_ERROR_CODES.INVALID_PLATFORM, 'Kova target must be a non-empty string.');
   }
 
+  const platform = Object.hasOwn(KOVA_PLATFORMS, target) ? KOVA_PLATFORMS[target] : undefined;
+
+  if (platform === undefined) {
+    throw new KovaError(KOVA_ERROR_CODES.UNSUPPORTED_PLATFORM, `Kova target is not supported: ${target}.`, {
+      details: { target, supported: Object.keys(KOVA_PLATFORMS) },
+    });
+  }
+
   const manifest = typeof input === 'string' ? parseKovaManifestJson(input) : input;
 
   if (manifest === null || typeof manifest !== 'object' || Array.isArray(manifest)) {
@@ -227,7 +246,7 @@ export function resolveKovaReleaseManifest(input, target, checksums) {
     throw new KovaError(KOVA_ERROR_CODES.INVALID_ARGUMENT, 'Release asset archive must be a bare file name.');
   }
 
-  const expectedArchive = `${KOVA_ARCHIVE_PREFIX}${version.value}-${target}.${getArchiveExtension(asset.archive)}`;
+  const expectedArchive = `${KOVA_ARCHIVE_PREFIX}${version.value}-${target}.${platform.archiveFormat}`;
 
   if (asset.archive !== expectedArchive) {
     throw new KovaError(KOVA_ERROR_CODES.INVALID_ARGUMENT, 'Release asset file name does not match version and target.', {
@@ -248,7 +267,16 @@ export function resolveKovaReleaseManifest(input, target, checksums) {
     });
   }
 
-  const url = new URL(asset.url);
+  let url;
+
+  try {
+    url = new URL(asset.url);
+  } catch (error) {
+    throw new KovaError(KOVA_ERROR_CODES.INVALID_ARGUMENT, 'Release asset URL must be an absolute URL.', {
+      cause: error,
+      details: { url: asset.url },
+    });
+  }
 
   if (url.protocol !== 'https:') {
     throw new KovaError(KOVA_ERROR_CODES.INVALID_ARGUMENT, 'Release asset URL must use HTTPS.');
@@ -260,7 +288,7 @@ export function resolveKovaReleaseManifest(input, target, checksums) {
     digest,
     archive: asset.archive,
     url: url.href,
-    format: asset.archive.endsWith('.zip') ? 'zip' : 'tar.gz',
+    format: platform.archiveFormat,
   });
 }
 
@@ -294,16 +322,26 @@ export function verifyKovaDigest(expected, actual) {
  * @returns {boolean} `true` only for the expected Kova archive name.
  */
 export function isKovaReleaseArchive(archive, version, target) {
-  return archive === `${KOVA_ARCHIVE_PREFIX}${version}-${target}.tar.gz` ||
-    archive === `${KOVA_ARCHIVE_PREFIX}${version}-${target}.zip`;
-}
+  if (typeof archive !== 'string' || typeof version !== 'string' || typeof target !== 'string') {
+    return false;
+  }
 
-/** @param {string} archive @returns {'tar.gz'|'zip'} */
-function getArchiveExtension(archive) {
-  if (archive.endsWith('.tar.gz')) return 'tar.gz';
-  if (archive.endsWith('.zip')) return 'zip';
+  const platform = Object.hasOwn(KOVA_PLATFORMS, target) ? KOVA_PLATFORMS[target] : undefined;
 
-  throw new KovaError(KOVA_ERROR_CODES.INVALID_ARGUMENT, 'Release asset must be a .tar.gz or .zip archive.');
+  if (platform === undefined) {
+    return false;
+  }
+
+  let parsed;
+
+  try {
+    parsed = parseKovaVersion(version);
+  } catch {
+    return false;
+  }
+
+  return parsed.kind === 'exact' &&
+    archive === `${KOVA_ARCHIVE_PREFIX}${parsed.value}-${target}.${platform.archiveFormat}`;
 }
 
 /** @param {string} text @returns {any} */

@@ -1,0 +1,33 @@
+name: Setup Kova
+description: Install and cache the Kova toolchain for GitHub Actions.
+inputs:
+  version:
+    description: Kova version selector such as latest, nightly, 0.4, 0.4.x, 0.4.1.x, or an exact SemVer.
+    required: false
+  channel:
+    description: Kova release channel. Accepts latest or nightly and cannot be combined with version.
+    required: false
+  cache:
+    description: Restore and save the Kova toolchain cache.
+    required: false
+    default: 'true'
+  token:
+    description: GitHub token used for rate-limit-friendly release API requests.
+    required: false
+outputs:
+  version:
+    description: Exact Kova version selected for the run. Reserved for the installation implementation.
+  target:
+    description: Canonical Kova release target selected for the runner. Reserved for the installation implementation.
+  digest:
+    description: Lowercase SHA-256 digest of the installed Kova archive. Reserved for the installation implementation.
+  kova-path:
+    description: Absolute path to the installed Kova executable. Reserved for the installation implementation.
+  cache-hit:
+    description: Whether the Kova toolchain was restored from cache. Reserved for the installation implementation.
+runs:
+  using: node20
+  main: src/index.mjs
+branding:
+  icon: download
+  color: purple

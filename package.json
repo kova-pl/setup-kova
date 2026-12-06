@@ -5,6 +5,16 @@
   "license": "Apache-2.0 OR MIT",
   "description": "Official GitHub Action to install and cache the Kova toolchain",
   "type": "module",
+  "main": "src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./cache": "./src/cache.mjs",
+    "./manifest": "./src/manifest.mjs",
+    "./platform": "./src/platform.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "test": "node --test test/*.test.mjs"
   }
