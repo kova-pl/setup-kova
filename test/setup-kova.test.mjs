@@ -183,11 +183,11 @@ test('action metadata declares the Node 24 entry point and exact inputs/outputs'
   assert.match(action, /cache-hit:/);
 
   for (const input of Object.values(KOVA_ACTION_INPUTS)) {
-    assert.match(action, new RegExp(`${input}:\\n`, 'i'));
+    assert.match(action, new RegExp(`${input}:\\r?\\n`, 'i'));
   }
 
   for (const output of Object.values(KOVA_ACTION_OUTPUTS)) {
-    assert.match(action, new RegExp(`${output}:\\n`, 'i'));
+    assert.match(action, new RegExp(`${output}:\\r?\\n`, 'i'));
   }
 
   assert.equal(packageJson.name, 'setup-kova');
