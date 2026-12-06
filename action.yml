@@ -25,6 +25,10 @@ outputs:
     description: Absolute path to the installed Kova executable.
   cache-hit:
     description: Whether a verified Kova toolchain installation was restored from cache.
+  keelc-path:
+    description: Absolute path to the installed keelc executable, or empty when unavailable.
+  sdk-dir:
+    description: Absolute path to the installed toolchain root.
 runs:
   using: node24
   main: src/index.mjs

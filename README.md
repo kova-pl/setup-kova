@@ -27,7 +27,18 @@ Use `version` for an exact release or a floating selector such as `latest`, `nig
 | `cache` | Restore and save the verified toolchain cache. Defaults to `true`. |
 | `token` | Optional GitHub token for release API requests. |
 
-The action exposes `version`, `target`, `digest`, `kova-path`, and `cache-hit` outputs.
+SDK releases install the complete `bin/`, `lib/`, `std/`, and `include/` layout.
+The action adds `bin/` to `PATH`, so `kova build hello.keel` can find the bundled
+runtime and standard library, and `keelc` is available in the same directory.
+Single-binary releases continue to put the executable on `PATH`.
+
+The action exposes `version`, `target`, `digest`, and `cache-hit`. The paths below locate the installation.
+
+| Output | Description |
+| --- | --- |
+| `kova-path` | Absolute path to the installed Kova executable, under `bin/` for SDK releases. |
+| `keelc-path` | Absolute path to the bundled `keelc` executable, or an empty string when unavailable. |
+| `sdk-dir` | Absolute path to the installed toolchain root. |
 
 ## Release Verification
 

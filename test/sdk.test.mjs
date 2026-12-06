@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { deflateRawSync, gzipSync } from 'node:zlib';
-import { atomicInstallKovaToolchain, runKovaAction } from '../src/index.mjs';
+import { applyKovaActionResult, atomicInstallKovaToolchain, runKovaAction } from '../src/index.mjs';
 import { KOVA_ERROR_CODES, KOVA_PLATFORMS } from '../src/platform.mjs';
 
 const VERSION = '0.4.4';
@@ -208,24 +208,31 @@ test('keeps the legacy root path for a single-executable ZIP', async (t) => {
   assert.equal(await readFile(result.executablePath, 'utf8'), 'compiler');
 });
 
-test('the action bypasses a binary-only SDK cache entry and reuses the complete recovery', async (t) => {
-  const { input, root, archive } = await fixture(t, linux, sdkEntries(linux));
-  let downloads = 0;
-  const run = () => runKovaAction({
+function runFixture({ input, root, archive }, target, overrides = {}) {
+  return runKovaAction({
     env: {
       INPUT_VERSION: VERSION, KOVA_CACHE_DIR: root,
       GITHUB_PATH: path.join(root, 'github-path'), GITHUB_OUTPUT: path.join(root, 'github-output'),
     },
     dependencies: {
-      resolveTarget: () => linux,
+      resolveTarget: () => target,
       fetchRelease: () => ({
         version: VERSION,
         checksums: [`${input.digest}  ${archive}`],
-        assets: [{ target: linux.id, archive, sha256: input.digest, url: `https://example.org/${archive}` }],
+        assets: [{ target: target.id, archive, sha256: input.digest, url: `https://example.org/${archive}` }],
       }),
-      downloadArchive: () => { downloads += 1; return input.archivePath; },
-      appendFile: () => {},
+      downloadArchive: () => input.archivePath,
+      ...overrides,
     },
+  });
+}
+
+test('the action bypasses a binary-only SDK cache entry and reuses the complete recovery', async (t) => {
+  const release = await fixture(t, linux, sdkEntries(linux));
+  let downloads = 0;
+  const run = () => runFixture(release, linux, {
+    downloadArchive: () => { downloads += 1; return release.input.archivePath; },
+    appendFile: () => {},
   });
 
   const first = await run();
@@ -243,4 +250,58 @@ test('the action bypasses a binary-only SDK cache entry and reuses the complete 
   assert.equal(await readFile(path.join(path.dirname(recovered.executablePath), '../lib/libkeel_rt.a'), 'utf8'), 'runtime');
   assert.deepEqual(await run(), { ...recovered, cacheHit: true });
   assert.equal(downloads, 1);
+});
+
+for (const sdk of [true, false]) {
+  test(`the action publishes ${sdk ? 'SDK' : 'legacy'} paths and outputs`, async (t) => {
+    const target = sdk ? windows : linux;
+    const entries = sdk ? sdkEntries(target) : [{ name: target.executable, content: 'compiler' }];
+    const release = await fixture(t, target, entries);
+    const outputs = [];
+    const cache = path.join(release.root, 'cache %');
+    const result = await runFixture(release, target, {
+      resolveCacheDir: () => cache,
+      setOutput: (name, value) => outputs.push([name, value]),
+    });
+    const executableDir = sdk ? path.join(result.installDir, 'bin') : result.installDir;
+    const executable = path.join(executableDir, target.executable);
+    const keelc = sdk ? path.join(executableDir, 'keelc.exe') : '';
+    assert.equal(result.executablePath, executable);
+    assert.equal(result.keelcPath, keelc || undefined);
+    assert.equal(await readFile(path.join(release.root, 'github-path'), 'utf8'), `${executableDir}\n`);
+    const expected = [
+      ['version', VERSION],
+      ['target', target.id],
+      ['digest', release.input.digest],
+      ['kova-path', executable],
+      ['cache-hit', 'false'],
+      ['keelc-path', keelc],
+      ['sdk-dir', result.installDir],
+    ];
+    assert.deepEqual(outputs, expected);
+    assert.equal(await readFile(path.join(release.root, 'github-output'), 'utf8'),
+      expected.map(([name, value]) => `${name}=${value}\n`).join(''));
+    if (sdk) {
+      assert.equal(await readFile(keelc, 'utf8'), 'compatibility compiler');
+      assert.equal(await readFile(path.join(executableDir, '../include/keel.h'), 'utf8'), 'header');
+    }
+  });
+}
+
+test('rejects unsafe SDK output paths before writing runner files', async () => {
+  const writes = [];
+  const result = {
+    version: VERSION,
+    target: linux.id,
+    digest: 'a'.repeat(64),
+    executablePath: path.join(tmpdir(), 'kova'),
+  };
+  const env = { GITHUB_PATH: 'github-path', GITHUB_OUTPUT: 'github-output' };
+  for (const field of ['installDir', 'keelcPath']) {
+    for (const value of ['relative', path.join(tmpdir(), 'invalid\npath')]) {
+      await assert.rejects(applyKovaActionResult({ ...result, [field]: value }, env, (...args) => writes.push(args)),
+        { code: KOVA_ERROR_CODES.INVALID_ARGUMENT });
+    }
+  }
+  assert.deepEqual(writes, []);
 });

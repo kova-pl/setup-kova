@@ -44,6 +44,8 @@ export const KOVA_ACTION_OUTPUTS = Object.freeze({
   DIGEST: 'digest',
   KOVA_PATH: 'kova-path',
   CACHE_HIT: 'cache-hit',
+  KEELC_PATH: 'keelc-path',
+  SDK_DIR: 'sdk-dir',
 });
 
 /** File written by GitHub Actions after a package manager mutates `PATH`. */
@@ -77,7 +79,13 @@ const VERSION_TAG_PREFIX = 'v';
  * @property {string} target Canonical Kova release target.
  * @property {string} digest Lowercase SHA-256 digest of the verified archive.
  * @property {string} executablePath Absolute path to the installed Kova executable.
+ * @property {string} [keelcPath] Absolute path to the installed keelc executable.
+ * @property {string} [installDir] Absolute path to the installed toolchain root.
  * @property {boolean} cacheHit Whether the toolchain came from a valid local cache.
+ */
+
+/**
+ * @typedef {Pick<KovaActionResult, 'executablePath' | 'installDir' | 'keelcPath'> & { cacheHit?: boolean }} KovaInstallation
  */
 
 /**
@@ -93,7 +101,7 @@ const VERSION_TAG_PREFIX = 'v';
  *   target: import('./platform.mjs').KovaTarget,
  *   inputs: KovaActionInputs,
  *   env: Record<string, string|undefined>,
- * }) => Promise<{ executablePath: string, cacheHit?: boolean }>|{ executablePath: string, cacheHit?: boolean }} [installRelease] Local installation override.
+ * }) => Promise<KovaInstallation>|KovaInstallation} [installRelease] Local installation override.
  * @property {(request: {
  *   release: ReturnType<typeof resolveReleaseManifest>,
  *   target: import('./platform.mjs').KovaTarget,
@@ -101,7 +109,7 @@ const VERSION_TAG_PREFIX = 'v';
  *   env: Record<string, string|undefined>,
  *   archivePath: string,
  * }) => Promise<string|void>|string|void} [downloadArchive] Archive downloader.
- * @property {(input: import('./cache.mjs').KovaAtomicInstallInput) => Promise<{ executablePath: string, installDir: string }>} [atomicInstall] Atomic cache installer.
+ * @property {(input: import('./cache.mjs').KovaAtomicInstallInput) => Promise<KovaInstallation>} [atomicInstall] Atomic cache installer.
  * @property {(env?: Record<string, string|undefined>, home?: string) => string|undefined} [resolveCacheDir] Cache directory resolver.
  * @property {(env: Record<string, string|undefined>) => string|undefined} [resolveReleaseRepository] Release repository resolver.
  * @property {(url: string, init?: object) => Promise<KovaTransportResponse>} [fetch] HTTP transport.
@@ -177,20 +185,44 @@ export async function applyKovaActionResult(result, env, appendFile) {
     throw new KovaError(KOVA_ERROR_CODES.INVALID_ACTION_INPUT, 'Kova Action result target must not contain line breaks.');
   }
 
-  await appendFile(env[KOVA_GITHUB_PATH_ENV], `${path.dirname(result.executablePath)}\n`);
-  await appendFile(env[KOVA_GITHUB_OUTPUT_ENV], `${formatKovaOutput(KOVA_ACTION_OUTPUTS.VERSION, version.value)}\n`);
-  await appendFile(env[KOVA_GITHUB_OUTPUT_ENV], `${formatKovaOutput(KOVA_ACTION_OUTPUTS.TARGET, result.target)}\n`);
-  await appendFile(env[KOVA_GITHUB_OUTPUT_ENV], `${formatKovaOutput(KOVA_ACTION_OUTPUTS.DIGEST, digest)}\n`);
-  await appendFile(env[KOVA_GITHUB_OUTPUT_ENV], `${formatKovaOutput(KOVA_ACTION_OUTPUTS.KOVA_PATH, result.executablePath)}\n`);
-  await appendFile(env[KOVA_GITHUB_OUTPUT_ENV], `${formatKovaOutput(KOVA_ACTION_OUTPUTS.CACHE_HIT, String(Boolean(result.cacheHit)))}\n`);
+  const { executablePath, installDir, keelcPath } = result;
+  for (const outputPath of [installDir, keelcPath]) {
+    if (outputPath !== undefined && (typeof outputPath !== 'string' || !path.isAbsolute(outputPath) || /[\0\r\n]/.test(outputPath))) {
+      throw new KovaError(KOVA_ERROR_CODES.INVALID_ARGUMENT, 'Kova installation output paths must be safe absolute paths.');
+    }
+  }
 
-  return Object.freeze({
+  const normalized = Object.freeze({
     version: version.value,
     target: result.target,
     digest,
-    executablePath: result.executablePath,
+    executablePath,
     cacheHit: Boolean(result.cacheHit),
+    ...(installDir === undefined ? {} : { installDir }),
+    ...(keelcPath === undefined ? {} : { keelcPath }),
   });
+
+  await appendFile(env[KOVA_GITHUB_PATH_ENV], `${path.dirname(executablePath)}\n`);
+  for (const [name, value] of kovaOutputEntries(normalized)) {
+    await appendFile(env[KOVA_GITHUB_OUTPUT_ENV], `${name}=${value}\n`);
+  }
+  return normalized;
+}
+
+function kovaOutputEntries(result) {
+  const names = KOVA_ACTION_OUTPUTS;
+  const entries = [
+    [names.VERSION, result.version],
+    [names.TARGET, result.target],
+    [names.DIGEST, result.digest],
+    [names.KOVA_PATH, result.executablePath],
+    [names.CACHE_HIT, String(result.cacheHit)],
+  ];
+  if (result.installDir !== undefined || result.keelcPath !== undefined) {
+    entries.push([names.KEELC_PATH, result.keelcPath ?? '']);
+  }
+  if (result.installDir !== undefined) entries.push([names.SDK_DIR, result.installDir]);
+  return entries;
 }
 
 /**
@@ -290,11 +322,9 @@ export async function runKovaAction({ env = process.env, dependencies = {} } = {
   const setOutput = dependencies.setOutput;
 
   if (setOutput !== undefined) {
-    await setOutput.call(dependencies, KOVA_ACTION_OUTPUTS.VERSION, normalized.version);
-    await setOutput.call(dependencies, KOVA_ACTION_OUTPUTS.TARGET, normalized.target);
-    await setOutput.call(dependencies, KOVA_ACTION_OUTPUTS.DIGEST, normalized.digest);
-    await setOutput.call(dependencies, KOVA_ACTION_OUTPUTS.KOVA_PATH, normalized.executablePath);
-    await setOutput.call(dependencies, KOVA_ACTION_OUTPUTS.CACHE_HIT, String(normalized.cacheHit));
+    for (const [name, value] of kovaOutputEntries(normalized)) {
+      await setOutput.call(dependencies, name, value);
+    }
   }
 
   return normalized;
@@ -311,7 +341,7 @@ async function installToolchainFromRelease({ inputs, target, env, dependencies }
       version: release.version,
       target: release.target,
       digest: release.digest,
-      executablePath: installation.executablePath,
+      ...installation,
       cacheHit: Boolean(installation.cacheHit),
     });
   }
@@ -358,8 +388,7 @@ async function installToolchainFromRelease({ inputs, target, env, dependencies }
         version: release.version,
         target: release.target,
         digest: release.digest,
-        executablePath: installed.executablePath,
-        cacheHit: installed.cacheHit,
+        ...installed,
       });
     } finally {
       if (archive.cleanupPath !== undefined) {
@@ -969,6 +998,8 @@ function validateInstallation(result, target) {
 
   return Object.freeze({
     executablePath: result.executablePath,
+    installDir: result.installDir,
+    keelcPath: result.keelcPath,
     cacheHit: typeof result.cacheHit === 'boolean' ? result.cacheHit : undefined,
   });
 }
@@ -1337,11 +1368,6 @@ function parseActionBoolean(value, name) {
   throw new KovaError(KOVA_ERROR_CODES.INVALID_ACTION_INPUT, `Kova ${name} input must be true or false.`, {
     details: { value },
   });
-}
-
-/** @param {string} name @param {string} value @returns {string} */
-function formatKovaOutput(name, value) {
-  return `${name}=${value.replaceAll('%', '%25').replaceAll('\n', '%0A').replaceAll('\r', '%0D')}`;
 }
 
 /** @param {string} file @param {string} content @returns {Promise<void>} */
