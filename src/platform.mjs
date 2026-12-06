@@ -99,6 +99,15 @@ export const KOVA_PLATFORMS = Object.freeze({
 /** Stable identifiers accepted by {@link resolveKovaTarget}. */
 export const KOVA_SUPPORTED_TARGETS = Object.freeze(Object.keys(KOVA_PLATFORMS));
 
+const KOVA_TARGETS_BY_PLATFORM = Object.freeze(
+  Object.fromEntries(
+    Object.values(KOVA_PLATFORMS).map((entry) => [
+      `${entry.nodePlatform}\0${entry.nodeArch}`,
+      entry,
+    ]),
+  ),
+);
+
 /**
  * Resolve a Node platform/architecture pair to its Kova release target.
  *
@@ -108,28 +117,30 @@ export const KOVA_SUPPORTED_TARGETS = Object.freeze(Object.keys(KOVA_PLATFORMS))
  * @throws {KovaError} `KOVA_INVALID_PLATFORM` for malformed values and
  * `KOVA_UNSUPPORTED_PLATFORM` for valid but unsupported combinations.
  */
-export function resolveKovaTarget(nodePlatform = process.platform, nodeArch = process.arch) {
-  if (typeof nodePlatform !== 'string' || nodePlatform.trim() === '') {
+export function resolveKovaTarget(nodePlatform, nodeArch) {
+  const platform = nodePlatform === undefined ? process.platform : nodePlatform;
+  const arch = nodeArch === undefined ? process.arch : nodeArch;
+
+  if (typeof platform !== 'string' || platform.trim() === '') {
     throw new KovaError(
       KOVA_ERROR_CODES.INVALID_PLATFORM,
       'Kova platform must be a non-empty string.',
-      { details: { platform: nodePlatform } },
+      { details: { platform } },
     );
   }
 
-  if (typeof nodeArch !== 'string' || nodeArch.trim() === '') {
+  if (typeof arch !== 'string' || arch.trim() === '') {
     throw new KovaError(
       KOVA_ERROR_CODES.INVALID_PLATFORM,
       'Kova architecture must be a non-empty string.',
-      { details: { arch: nodeArch } },
+      { details: { arch } },
     );
   }
 
-  const platform = nodePlatform.trim();
-  const arch = nodeArch.trim();
-  const resolved = Object.values(KOVA_PLATFORMS).find(
-    (candidate) => candidate.nodePlatform === platform && candidate.nodeArch === arch,
-  );
+  const key = `${platform}\0${arch}`;
+  const resolved = Object.hasOwn(KOVA_TARGETS_BY_PLATFORM, key)
+    ? KOVA_TARGETS_BY_PLATFORM[key]
+    : undefined;
 
   if (resolved === undefined) {
     throw new KovaError(
