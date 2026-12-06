@@ -137,7 +137,9 @@ export function resolveKovaTarget(nodePlatform, nodeArch) {
     );
   }
 
-  const key = `${platform}\0${arch}`;
+  const normalizedPlatform = platform.trim();
+  const normalizedArch = arch.trim();
+  const key = `${normalizedPlatform}\0${normalizedArch}`;
   const resolved = Object.hasOwn(KOVA_TARGETS_BY_PLATFORM, key)
     ? KOVA_TARGETS_BY_PLATFORM[key]
     : undefined;
@@ -145,8 +147,14 @@ export function resolveKovaTarget(nodePlatform, nodeArch) {
   if (resolved === undefined) {
     throw new KovaError(
       KOVA_ERROR_CODES.UNSUPPORTED_PLATFORM,
-      `Kova does not publish a toolchain for ${platform}/${arch}.`,
-      { details: { platform, arch, supported: KOVA_SUPPORTED_TARGETS } },
+      `Kova does not publish a toolchain for ${normalizedPlatform}/${normalizedArch}.`,
+      {
+        details: {
+          platform: normalizedPlatform,
+          arch: normalizedArch,
+          supported: KOVA_SUPPORTED_TARGETS,
+        },
+      },
     );
   }
 
