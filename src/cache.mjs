@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { createReadStream } from 'node:fs';
-import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { constants, createReadStream } from 'node:fs';
+import { access, chmod, copyFile, lstat, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { normalizeKovaDigest, parseKovaVersion, verifyKovaDigest } from './manifest.mjs';
@@ -116,19 +116,19 @@ export function buildKovaCacheKey(input) {
 /**
  * @typedef {object} KovaAtomicInstallInput
  * @property {string} target Canonical Kova release target.
- * @property {string} archivePath Absolute path to the verified release archive.
+ * @property {string} archivePath Absolute path to the release archive.
  * @property {string} installDir Absolute destination directory for the toolchain.
+ * @property {string} digest Expected SHA-256 from the release contract.
  * @property {string} [version] Exact release version, when known.
- * @property {string} [digest] Expected SHA-256. Without it, the caller is responsible for verifying the archive.
  */
 
 /**
  * Atomically install a verified Kova archive.
  *
- * Stage the archive and its executable on the destination filesystem. Compare
- * cached executables against the staged executable before reusing them. An
- * occupied directory that fails validation is preserved if it cannot be
- * replaced atomically.
+ * Verify the staged archive against the expected digest before extracting its
+ * executable. Compare cached executables against the staged executable before
+ * reusing them. An occupied directory that fails validation is preserved if
+ * it cannot be replaced atomically.
  *
  * @param {KovaAtomicInstallInput} input Installation request.
  * @returns {Promise<{ executablePath: string, installDir: string }>} Installed executable and directory.
@@ -163,7 +163,7 @@ export async function atomicInstallKovaToolchain(input) {
     throw new KovaError(KOVA_ERROR_CODES.INVALID_VERSION, 'Kova atomic install requires an exact version.');
   }
 
-  const expectedDigest = input.digest === undefined ? undefined : normalizeKovaDigest(input.digest);
+  const expectedDigest = normalizeKovaDigest(input.digest);
   const installDir = path.resolve(input.installDir);
   const parent = path.dirname(installDir);
   const executablePath = path.join(installDir, platform.executable);
@@ -173,18 +173,20 @@ export async function atomicInstallKovaToolchain(input) {
     throw new KovaError(KOVA_ERROR_CODES.INVALID_ARGUMENT, 'Kova install directory must have a parent directory.');
   }
 
-  if (!(await stat(input.archivePath)).isFile()) {
-    throw new KovaError(KOVA_ERROR_CODES.INVALID_ARGUMENT, 'Kova archive must be a regular file.');
-  }
-
-  await mkdir(parent, { recursive: true });
-  const staging = await mkdtemp(path.join(parent, '.kova-stage-'));
+  let staging;
+  let installFailed = false;
 
   try {
+    if (!(await stat(input.archivePath)).isFile()) {
+      throw new KovaError(KOVA_ERROR_CODES.INVALID_ARGUMENT, 'Kova archive must be a regular file.');
+    }
+
+    await mkdir(parent, { recursive: true });
+    staging = await mkdtemp(path.join(parent, '.kova-stage-'));
+
     const archive = path.join(staging, `archive.${platform.archiveFormat}`);
     await copyFile(input.archivePath, archive);
-    const digest = await sha256File(archive);
-    if (expectedDigest !== undefined) verifyKovaDigest(expectedDigest, digest);
+    const digest = verifyKovaDigest(expectedDigest, await sha256File(archive));
 
     const candidate = path.join(staging, 'install');
     await mkdir(candidate);
@@ -219,8 +221,26 @@ export async function atomicInstallKovaToolchain(input) {
     }
 
     return result;
+  } catch (cause) {
+    installFailed = true;
+    if (cause instanceof KovaError) throw cause;
+    throw new KovaError(KOVA_ERROR_CODES.INVALID_ARGUMENT, 'Could not install the Kova toolchain.', {
+      cause,
+      details: { installDir },
+    });
   } finally {
-    await rm(staging, { recursive: true, force: true });
+    if (staging !== undefined) {
+      try {
+        await rm(staging, { recursive: true, force: true });
+      } catch (cause) {
+        if (!installFailed) {
+          throw new KovaError(KOVA_ERROR_CODES.INVALID_ARGUMENT, 'Could not clean up the Kova staging directory.', {
+            cause,
+            details: { staging },
+          });
+        }
+      }
+    }
   }
 }
 
@@ -235,11 +255,11 @@ async function hasVerifiedInstall({ installDir, executablePath }, identity, chec
 
     const executable = await lstat(executablePath);
     if (!executable.isFile() || executable.size === 0) return false;
-    if (process.platform !== 'win32' && (executable.mode & 0o111) === 0) return false;
+    if (process.platform !== 'win32') await access(executablePath, constants.X_OK);
 
     return await sha256File(executablePath) === checksum;
   } catch (error) {
-    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return false;
+    if (['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(error.code)) return false;
     throw error;
   }
 }
