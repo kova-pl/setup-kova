@@ -19,6 +19,7 @@ import {
   resolveKovaCacheDir,
   runKovaAction,
 } from '../src/index.mjs';
+import { resolveTarCommand } from '../src/cache.mjs';
 import { KOVA_ERROR_CODES, KovaError, resolveKovaTarget } from '../src/platform.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -28,7 +29,7 @@ const DIGEST = 'a'.repeat(64);
 const OTHER_DIGEST = 'b'.repeat(64);
 
 async function makeWorkspace() {
-  const root = await mkdtemp(path.join(tmpdir(), 'setup-kova-test-'));
+  const root = await mkdtemp(path.join(tmpdir(), 'setup kova test-'));
   return {
     root,
     cacheDir: path.join(root, 'cache'),
@@ -85,16 +86,16 @@ function releaseTagApiUrl(tag) {
 async function writeArchive(directory, version = VERSION) {
   const executable = path.join(directory, TARGET.executable);
   await writeFile(executable, '#!/bin/sh\necho kova\n', { mode: 0o755 });
-  const archive = path.join(directory, archiveName(version));
+  const archive = archiveName(version);
   const args = TARGET.archiveFormat === 'zip'
-    ? ['-cq', archive, '-C', directory, TARGET.executable]
-    : ['-czf', archive, '-C', directory, TARGET.executable];
+    ? ['-cq', archive, TARGET.executable]
+    : ['-czf', archive, TARGET.executable];
   if (TARGET.archiveFormat === 'zip') {
-    await execFileAsync('zip', args);
+    await execFileAsync('zip', args, { cwd: directory });
   } else {
-    await execFileAsync('tar', args);
+    await execFileAsync('tar', args, { cwd: directory });
   }
-  return { archive, digest: await sha256File(archive) };
+  return { archive: path.join(directory, archive), digest: await sha256File(path.join(directory, archive)) };
 }
 async function sha256File(file) {
   const bytes = await readFile(file);
@@ -235,6 +236,31 @@ test('cache contracts bind target, exact version and digest', () => {
   assert.notEqual(key, buildKovaCacheKey({ target: TARGET.id, version: VERSION, digest: OTHER_DIGEST }));
   assert.equal(resolveKovaCacheDir({ KOVA_CACHE_DIR: cacheRoot }), path.join(cacheRoot, '.kova-cache'));
   assert.equal(resolveKovaCacheDir({ RUNNER_TOOL_CACHE: toolCacheRoot }), path.join(toolCacheRoot, '.kova-cache'));
+});
+
+test('tar resolution prefers Windows System32 bsdtar and falls back safely', () => {
+  const systemRoot = 'C:\\Program Files\\Windows';
+  const systemTar = path.win32.join(systemRoot, 'System32', 'tar.exe');
+  const missing = path.win32.join('D:\\Absent', 'System32', 'tar.exe');
+
+  assert.equal(resolveTarCommand({
+    platform: 'win32',
+    systemRoot,
+    exists: (file) => file === systemTar,
+  }), systemTar);
+  assert.equal(resolveTarCommand({
+    platform: 'win32',
+    systemRoot,
+    exists: (file) => file === missing,
+  }), 'tar');
+  assert.equal(resolveTarCommand({
+    platform: 'win32',
+    systemRoot,
+    exists: () => { throw new Error('probe failed'); },
+  }), 'tar');
+  assert.equal(resolveTarCommand({ platform: 'win32', systemRoot: '', exists: () => true }), 'tar');
+  assert.equal(resolveTarCommand({ platform: 'linux', systemRoot, exists: () => true }), 'tar');
+  assert.equal(resolveTarCommand({ platform: 'darwin', systemRoot, exists: () => true }), 'tar');
 });
 
 test('applyKovaActionResult writes one PATH line and exact outputs', async () => {

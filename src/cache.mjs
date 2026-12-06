@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { constants, createReadStream } from 'node:fs';
+import { constants, createReadStream, existsSync } from 'node:fs';
 import { access, chmod, copyFile, lstat, mkdir, mkdtemp, readFile, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -10,6 +10,57 @@ import { KOVA_ERROR_CODES, KOVA_PLATFORMS, KovaError } from './platform.mjs';
 const execFileAsync = promisify(execFile);
 const INSTALL_RECORD = '.kova-install';
 const EXECUTABLE_MODE = 0o755;
+
+/**
+ * Resolve the tar executable used to inspect and extract a Kova archive.
+ *
+ * Windows ships bsdtar in System32, while a GNU tar earlier on `PATH` can
+ * reject Windows archive paths. Prefer the system bsdtar when available and
+ * retain `tar` as the portable fallback on every platform.
+ *
+ * @param {object} [options] Resolution inputs.
+ * @param {string} [options.platform] Node platform override.
+ * @param {string|undefined} [options.systemRoot] Windows system root override.
+ * @param {(file: string) => boolean} [options.exists] Path probe.
+ * @returns {string} Tar executable name or absolute path.
+ */
+export function resolveTarCommand({
+  platform = process.platform,
+  systemRoot = process.env.SystemRoot,
+  exists = existsSync,
+} = {}) {
+  if (typeof exists !== 'function') return 'tar';
+  if (platform !== 'win32' || typeof systemRoot !== 'string' || systemRoot.trim() === '') {
+    return 'tar';
+  }
+
+  const executable = path.win32.join(systemRoot, 'System32', 'tar.exe');
+  try {
+    return exists(executable) ? executable : 'tar';
+  } catch {
+    return 'tar';
+  }
+}
+
+function tarInvocation(archive, destination, windows) {
+  const resolvedArchive = windows ? path.resolve(archive) : archive;
+  const resolvedDestination = windows ? path.resolve(destination) : destination;
+  const archiveArgument = windows ? `./${path.basename(resolvedArchive)}` : resolvedArchive;
+
+  return {
+    archive: archiveArgument,
+    cwd: windows ? path.dirname(resolvedArchive) : resolvedDestination,
+    extraction: [
+      '-xf',
+      archiveArgument,
+      ...windows ? ['-C', resolvedDestination] : [],
+      '--no-recursion',
+      '--no-same-permissions',
+      '--no-same-owner',
+      '--',
+    ],
+  };
+}
 
 /** Version prefix for Kova toolchain cache keys. */
 export const KOVA_CACHE_KEY_PREFIX = 'kova-v1';
@@ -191,7 +242,10 @@ export async function atomicInstallKovaToolchain(input) {
 
     const candidate = path.join(staging, 'install');
     await mkdir(candidate);
-    await extractKovaExecutable(platform, archive, candidate);
+    const tool = platform.archiveFormat === 'zip' && process.platform !== 'win32'
+      ? 'unzip'
+      : resolveTarCommand();
+    await extractKovaExecutable(platform, archive, candidate, tool);
     const executable = path.join(candidate, platform.executable);
     const info = await lstat(executable);
 
@@ -295,15 +349,17 @@ async function sha256File(file) {
   return hash.digest('hex');
 }
 
-async function extractKovaExecutable(platform, archive, cwd) {
+async function extractKovaExecutable(platform, archive, destination, tool) {
   const useUnzip = platform.archiveFormat === 'zip' && process.platform !== 'win32';
-  const tool = useUnzip ? 'unzip' : 'tar';
+  const windowsTar = !useUnzip && process.platform === 'win32';
+  const invocation = tarInvocation(archive, destination, windowsTar);
+  const archiveArgument = invocation.archive;
   const env = { ...process.env };
   for (const key of ['TAR_OPTIONS', 'UNZIP', 'UNZIPOPT', 'ZIPINFO', 'ZIPINFOOPT']) delete env[key];
-  const options = { cwd, env, windowsHide: true };
+  const options = { cwd: invocation.cwd, env, windowsHide: true };
 
   try {
-    const { stdout } = await execFileAsync(tool, useUnzip ? ['-Z', '-1', archive] : ['-tf', archive], options);
+    const { stdout } = await execFileAsync(tool, useUnzip ? ['-Z', '-1', archiveArgument] : ['-tf', archiveArgument], options);
     // Select the executable at the archive root, including tar's ./ spelling.
     // No other archive paths or link targets are used as extraction arguments.
     const entries = stdout.split(/\r?\n/).filter((entry) => entry.replace(/^(?:\.\/)+/, '') === platform.executable);
@@ -315,8 +371,8 @@ async function extractKovaExecutable(platform, archive, cwd) {
 
     const [entry] = entries;
     const args = useUnzip
-      ? ['-oq', archive, entry]
-      : ['-xf', archive, '--no-recursion', '--no-same-permissions', '--no-same-owner', '--', entry];
+      ? ['-oq', archiveArgument, entry]
+      : [...invocation.extraction, entry];
     await execFileAsync(tool, args, options);
   } catch (cause) {
     if (cause instanceof KovaError) throw cause;
