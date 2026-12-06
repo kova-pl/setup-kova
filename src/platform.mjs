@@ -40,10 +40,11 @@ export class KovaError extends Error {
 
 /**
  * @typedef {object} KovaTarget
- * @property {string} id Stable Node platform/architecture identifier.
+ * @property {string} id Canonical Kova release target identifier.
  * @property {string} nodePlatform Value reported by `process.platform`.
  * @property {string} nodeArch Value reported by `process.arch`.
- * @property {string} target Canonical Kova release target triple.
+ * @property {string} target Canonical Kova release target identifier.
+ * @property {string} triple Rust target triple used by the release build.
  * @property {string} archiveFormat Release archive format (`tar.gz` or `zip`).
  * @property {string} executable Name of the Kova executable in the archive.
  */
@@ -53,47 +54,40 @@ const target = (id, nodePlatform, nodeArch, triple, archiveFormat, executable) =
     id,
     nodePlatform,
     nodeArch,
-    target: triple,
+    target: id,
+    triple,
     archiveFormat,
     executable,
   });
 
-/** Supported Kova release targets, keyed by Node platform/architecture. */
+/** Supported Kova release targets, keyed by canonical target identifier. */
 export const KOVA_PLATFORMS = Object.freeze({
-  'linux-x64': target(
-    'linux-x64',
-    'linux',
-    'x64',
-    'x86_64-unknown-linux-gnu',
-    'tar.gz',
-    'kova',
-  ),
-  'linux-arm64': target(
-    'linux-arm64',
-    'linux',
-    'arm64',
-    'aarch64-unknown-linux-gnu',
-    'tar.gz',
-    'kova',
-  ),
-  'darwin-x64': target(
-    'darwin-x64',
-    'darwin',
-    'x64',
-    'x86_64-apple-darwin',
-    'tar.gz',
-    'kova',
-  ),
-  'darwin-arm64': target(
-    'darwin-arm64',
+  'macos-arm64': target(
+    'macos-arm64',
     'darwin',
     'arm64',
     'aarch64-apple-darwin',
     'tar.gz',
     'kova',
   ),
-  'win32-x64': target(
-    'win32-x64',
+  'linux-x86_64': target(
+    'linux-x86_64',
+    'linux',
+    'x64',
+    'x86_64-unknown-linux-gnu',
+    'tar.gz',
+    'kova',
+  ),
+  'linux-aarch64': target(
+    'linux-aarch64',
+    'linux',
+    'arm64',
+    'aarch64-unknown-linux-gnu',
+    'tar.gz',
+    'kova',
+  ),
+  'windows-x86_64': target(
+    'windows-x86_64',
     'win32',
     'x64',
     'x86_64-pc-windows-msvc',
@@ -133,8 +127,9 @@ export function resolveKovaTarget(nodePlatform = process.platform, nodeArch = pr
 
   const platform = nodePlatform.trim();
   const arch = nodeArch.trim();
-  const id = `${platform}-${arch}`;
-  const resolved = KOVA_PLATFORMS[id];
+  const resolved = Object.values(KOVA_PLATFORMS).find(
+    (candidate) => candidate.nodePlatform === platform && candidate.nodeArch === arch,
+  );
 
   if (resolved === undefined) {
     throw new KovaError(
