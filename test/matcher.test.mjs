@@ -54,8 +54,8 @@ function applyPattern(pattern, match, base) {
 }
 
 // Mirrors the GitHub runner's IssueMatcher: patterns accumulate in order and a
-// missing follow-up line discards the partial match so the next header can start
-// a fresh diagnostic.
+// missing follow-up line discards the partial match. Retry the same line after
+// clearing that state so an adjacent header can start a fresh diagnostic.
 function createMatcher() {
   const state = patterns.map(() => null);
 
@@ -75,8 +75,9 @@ function createMatcher() {
     const result = pattern.regexp.exec(line);
 
     if (result === null) {
-      if (index > 0) state[index - 1] = null;
-      return null;
+      if (index === 0) return null;
+      state[index - 1] = null;
+      return match(line);
     }
 
     const issue = applyPattern(pattern, result, index === 0 ? {} : state[index - 1]);
@@ -242,6 +243,24 @@ test('emits only after the location line arrives', () => {
     file: 'src/order.kova',
     line: 1,
     column: 2,
+  });
+});
+
+test('retries an adjacent diagnostic header when a location is pending', () => {
+  const issues = annotate([
+    'error[E0001]: header without its location',
+    'warning[W0002]: adjacent header takes over',
+    '  --> src/adjacent.kova:12:7',
+  ]);
+
+  assert.equal(issues.length, 1);
+  assert.deepEqual(issues[0], {
+    severity: 'warning',
+    code: 'W0002',
+    message: 'adjacent header takes over',
+    file: 'src/adjacent.kova',
+    line: 12,
+    column: 7,
   });
 });
 
