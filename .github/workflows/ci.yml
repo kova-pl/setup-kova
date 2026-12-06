@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   test:
-    name: Node 20 (${{ matrix.target }})
+    name: Node 24 (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     strategy:
@@ -42,12 +42,12 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Set up Node.js 20
-        uses: actions/setup-node@v4
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v7
         with:
-          node-version: '20'
+          node-version: '24'
 
       - name: Validate native Node platform and Kova target
         shell: bash
@@ -102,12 +102,12 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Set up Node.js 20
-        uses: actions/setup-node@v4
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v7
         with:
-          node-version: '20'
+          node-version: '24'
 
       - name: Resolve exact toolchain tag
         id: toolchain

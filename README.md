@@ -4,6 +4,8 @@
 
 `kova-pl/setup-kova` is the official GitHub Action for installing, verifying, and caching prebuilt Kova toolchains from [`kova-pl/kova`](https://github.com/kova-pl/kova).
 
+The action and CI run on Node.js 24. CI uses `actions/checkout@v7` and `actions/setup-node@v7`.
+
 ## Usage
 
 ```yaml

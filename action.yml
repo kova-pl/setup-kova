@@ -26,7 +26,7 @@ outputs:
   cache-hit:
     description: Whether a verified Kova toolchain installation was restored from cache.
 runs:
-  using: node20
+  using: node24
   main: src/index.mjs
 branding:
   icon: download

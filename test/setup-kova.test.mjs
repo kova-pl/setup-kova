@@ -173,12 +173,12 @@ async function runWith(workspace, dependencies, extraEnv = {}) {
   return { report, outputs, appended };
 }
 
-test('action metadata declares the Node 20 entry point and exact inputs/outputs', async () => {
+test('action metadata declares the Node 24 entry point and exact inputs/outputs', async () => {
   const action = await readFile(new URL('../action.yml', import.meta.url), 'utf8');
   const packageJson = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
 
   assert.match(action, /name: Setup Kova/);
-  assert.match(action, /using: node20/);
+  assert.match(action, /^  using: node24$/m);
   assert.match(action, /main: src\/index\.mjs/);
   assert.match(action, /cache-hit:/);
 
