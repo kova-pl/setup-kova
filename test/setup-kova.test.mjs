@@ -499,6 +499,48 @@ test('latest and nightly select the newest matching stable or prerelease release
   }
 });
 
+test('nightly metadata classifies exact tags without a prerelease suffix', async () => {
+  const workspace = await makeWorkspace();
+  const nightlyVersion = '0.5.0';
+  const installRelease = async ({ release }) => ({
+    executablePath: path.join(workspace.cacheDir, release.version, 'kova'),
+  });
+
+  try {
+    for (const metadata of [{ prerelease: true }, { channel: 'canary' }]) {
+      const releases = [VERSION, nightlyVersion].map((version) => ({
+        ...(version === nightlyVersion ? metadata : {}),
+        tag_name: `v${version}`,
+        assets: [{
+          name: archiveName(version),
+          digest: `sha256:${DIGEST}`,
+          browser_download_url: releaseManifest(DIGEST, version).assets[TARGET.id].url,
+        }],
+      }));
+      const dependencies = {
+        fetch: async () => ({ status: 200, body: JSON.stringify(releases) }),
+        installRelease,
+      };
+
+      const latest = await runWith(workspace, dependencies, { INPUT_VERSION: 'latest' });
+      const nightly = await runWith(workspace, dependencies, { INPUT_VERSION: 'nightly' });
+      const { archive, url } = releaseManifest(DIGEST, nightlyVersion).assets[TARGET.id];
+      const injected = await runWith(workspace, {
+        fetchRelease: async () => ({
+          ...metadata, version: nightlyVersion, target: TARGET.id, archive, url, digest: DIGEST,
+        }),
+        installRelease,
+      }, { INPUT_VERSION: 'nightly' });
+
+      assert.equal(latest.report.version, VERSION);
+      assert.equal(nightly.report.version, nightlyVersion);
+      assert.deepEqual(injected.report, nightly.report);
+    }
+  } finally {
+    await cleanup(workspace.root);
+  }
+});
+
 test('release and token request failures propagate before success outputs', async () => {
   const workspace = await makeWorkspace();
   const writes = [];
@@ -744,6 +786,10 @@ test('a wildcard falls back to a prerelease when no stable release matches', asy
   const calls = [];
 
   try {
+    const installRelease = async ({ release }) => ({
+      executablePath: path.join(workspace.cacheDir, release.version, 'kova'),
+    });
+    const env = { INPUT_VERSION: '0.4.x' };
     const { report } = await runWith(workspace, {
       fetch: async (requestUrl) => {
         calls.push(requestUrl);
@@ -756,14 +802,15 @@ test('a wildcard falls back to a prerelease when no stable release matches', asy
           }]),
         };
       },
-      installRelease: async ({ release }) => ({
-        ...release,
-        executablePath: path.join(workspace.cacheDir, release.version, 'kova'),
-        cacheHit: false,
-      }),
-    }, { INPUT_VERSION: '0.4.x' });
+      installRelease,
+    }, env);
+    const injected = await runWith(workspace, {
+      fetchRelease: async () => [releaseManifest(DIGEST, version)],
+      installRelease,
+    }, env);
 
     assert.equal(report.version, version);
+    assert.deepEqual(injected.report, report);
     assert.deepEqual(calls, ['https://api.github.com/repos/kova-pl/kova/releases?per_page=100']);
   } finally {
     await cleanup(workspace.root);
@@ -806,7 +853,7 @@ test('a manifest version must match the selected GitHub release tag', async () =
   }
 });
 
-test('a damaged cached executable is quarantined and a recovery install is reusable', async () => {
+test('a damaged cached executable is bypassed and a recovery install is reusable', async () => {
   const workspace = await makeWorkspace();
   const archive = await writeArchive(workspace.root);
   const archiveBytes = await readFile(archive.archive);
@@ -836,7 +883,8 @@ test('a damaged cached executable is quarantined and a recovery install is reusa
     assert.notEqual(recoveryDir, primaryDir);
     assert.ok(path.basename(recoveryDir).startsWith(`${cacheKey}.recovery-`));
     assert.ok(await stat(recoveryDir).then((info) => info.isDirectory()));
-    assert.equal(await stat(primaryDir).catch(() => undefined), undefined);
+    assert.equal(await readFile(first.report.executablePath, 'utf8'), damaged);
+    assert.equal(await readFile(recovered.report.executablePath, 'utf8'), original);
 
     const reused = await runWith(workspace, {
       fetchRelease: async () => releaseManifest(archive.digest),
@@ -845,6 +893,44 @@ test('a damaged cached executable is quarantined and a recovery install is reusa
     assert.equal(reused.report.cacheHit, true);
     assert.equal(reused.report.executablePath, recovered.report.executablePath);
     assert.ok(await stat(reused.report.executablePath).then((info) => info.isFile()));
+  } finally {
+    await cleanup(workspace.root);
+  }
+});
+
+test('an unrelated installer failure preserves the cached executable and propagates', async () => {
+  const workspace = await makeWorkspace();
+  const archive = await writeArchive(workspace.root);
+  const fetchRelease = async () => releaseManifest(archive.digest);
+  const failure = new KovaError(KOVA_ERROR_CODES.INVALID_ARGUMENT, 'installation staging is unavailable');
+  const attempted = [];
+  const writes = [];
+
+  try {
+    const { report } = await runWith(workspace, {
+      fetchRelease,
+      downloadArchive: async () => archive.archive,
+    });
+    const original = await readFile(report.executablePath);
+    const installDir = path.dirname(report.executablePath);
+
+    await assert.rejects(runWith(workspace, {
+      fetchRelease,
+      atomicInstall: async (input) => {
+        attempted.push(input.installDir);
+        throw failure;
+      },
+      appendFile: (...args) => writes.push(args),
+      setOutput: (...args) => writes.push(args),
+    }), (error) => error === failure);
+
+    assert.deepEqual(attempted, [installDir]);
+    assert.deepEqual(writes, []);
+    assert.deepEqual(await readFile(report.executablePath), original);
+    assert.deepEqual(await readdir(path.dirname(installDir)), [path.basename(installDir)]);
+
+    const retry = await runWith(workspace, { fetchRelease });
+    assert.deepEqual(retry.report, { ...report, cacheHit: true });
   } finally {
     await cleanup(workspace.root);
   }

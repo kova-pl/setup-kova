@@ -334,43 +334,20 @@ async function installToolchainFromRelease({ inputs, target, env, dependencies }
     cacheKey,
     temporaryRoot: inputs.cache ? undefined : cacheDir,
   };
-  const cached = await findCachedInstallation(layout, release, target, inputs.cache);
   let installedSuccessfully = false;
 
   try {
     const archive = await ensureReleaseArchive({ release, inputs, env, dependencies, layout });
 
     try {
-      const install = dependencies.atomicInstall ?? atomicInstallKovaToolchain;
-
-      if (typeof install !== 'function') {
-        throw new KovaError(KOVA_ERROR_CODES.INVALID_ARGUMENT, 'Kova Action atomicInstall dependency must be a function.');
-      }
-
-      let installDir = cached?.installDir ?? await selectInstallDirectory(layout, inputs.cache);
-      let installed;
-
-      try {
-        installed = validateInstallation(await install({
-          target: release.target,
-          archivePath: archive.archivePath,
-          installDir,
-          digest: release.digest,
-          version: release.version,
-        }), target);
-      } catch (cause) {
-        if (!inputs.cache || cached === undefined) throw cause;
-
-        await quarantineInstallation(installDir);
-        installDir = createRecoveryInstallDirectory(layout);
-        installed = validateInstallation(await install({
-          target: release.target,
-          archivePath: archive.archivePath,
-          installDir,
-          digest: release.digest,
-          version: release.version,
-        }), target);
-      }
+      const installed = await installVerifiedArchive({
+        release,
+        target,
+        archivePath: archive.archivePath,
+        layout,
+        cache: inputs.cache,
+        install: dependencies.atomicInstall ?? atomicInstallKovaToolchain,
+      });
 
       installedSuccessfully = true;
 
@@ -379,7 +356,7 @@ async function installToolchainFromRelease({ inputs, target, env, dependencies }
         target: release.target,
         digest: release.digest,
         executablePath: installed.executablePath,
-        cacheHit: cached !== undefined && installed.executablePath === cached.executablePath,
+        cacheHit: installed.cacheHit,
       });
     } finally {
       if (archive.cleanupPath !== undefined) {
@@ -404,14 +381,13 @@ async function installToolchainFromRelease({ inputs, target, env, dependencies }
 
 async function resolveActionRelease({ inputs, target, env, dependencies }) {
   const reader = dependencies.fetchRelease;
-  let document;
 
-  if (reader !== undefined) {
-    document = await reader({ inputs, target, env });
-  } else {
-    document = await fetchDefaultRelease({ inputs, target, env, dependencies });
+  if (reader === undefined) {
+    const release = await fetchDefaultRelease({ inputs, target, env, dependencies });
+    return validateResolvedRelease(release, target);
   }
 
+  const document = await reader({ inputs, target, env });
   return normalizeReleaseDocument(document, target, inputs.version);
 }
 
@@ -427,6 +403,8 @@ function normalizeReleaseDocument(document, target, selector) {
 
   const release = resolveReleaseManifest({
     version: document.version,
+    channel: document.channel ?? document.distTag ?? document.dist_tag,
+    prerelease: document.prerelease,
     assets: {
       [target.id]: {
         archive: document.archive,
@@ -486,21 +464,6 @@ function validateResolvedRelease(value, target) {
   });
 }
 
-function versionMatchesSelector(version, selector) {
-  if (selector.kind === 'exact') return version === selector.value;
-  if (selector.kind === 'latest' || selector.kind === 'nightly') return true;
-
-  const parts = selector.value.split('.');
-
-  if (parts.at(-1) === 'x') parts.pop();
-
-  const candidate = parseComparableSemver(version);
-
-  return compareNumericText(parts[0], candidate.major) === 0 &&
-    compareNumericText(parts[1], candidate.minor) === 0 &&
-    (parts.length < 3 || compareNumericText(parts[2], candidate.patch) === 0);
-}
-
 async function fetchDefaultRelease({ inputs, target, env, dependencies }) {
   const repository = readReleaseRepository(env, dependencies.resolveReleaseRepository);
   const transport = dependencies.fetch;
@@ -524,8 +487,7 @@ async function fetchDefaultRelease({ inputs, target, env, dependencies }) {
       token: inputs.token,
       transport,
     });
-  const record = selectGitHubRelease(payload, selector, repository);
-  const version = releaseVersionFromRecord(record);
+  const { record, version } = selectGitHubRelease(payload, selector, target);
   const checksums = new Map();
 
   for (const asset of Array.isArray(record.assets) ? record.assets : []) {
@@ -689,14 +651,11 @@ function bindManifestToRelease(manifest, version) {
   return manifest;
 }
 
-function selectGitHubRelease(payload, selector, repository) {
+function selectGitHubRelease(payload, selector, target) {
   const records = Array.isArray(payload) ? payload : [payload];
-
-  if (records.length === 0) {
-    throw new KovaError(KOVA_ERROR_CODES.INVALID_VERSION, `Could not find Kova release ${selector.value}.`);
-  }
-
-  const candidates = [];
+  const recordsByVersion = new Map();
+  const catalog = [];
+  const selectionDigest = '0'.repeat(64);
 
   for (const record of records) {
     if (record === null || typeof record !== 'object' || Array.isArray(record) || record.draft === true) continue;
@@ -709,37 +668,25 @@ function selectGitHubRelease(payload, selector, repository) {
       continue;
     }
 
-    if (!versionMatchesSelector(version, selector)) continue;
-
-    if (selector.kind === 'latest' && hasPrerelease(version)) continue;
-    if (selector.kind === 'nightly' && !hasPrerelease(version)) continue;
-
-    candidates.push({ record, version, prerelease: hasPrerelease(version) });
-  }
-
-  if (candidates.length === 0) {
-    throw new KovaError(KOVA_ERROR_CODES.INVALID_VERSION, `Could not find Kova release ${selector.value} in ${repository}.`, {
-      details: { selector: selector.value },
+    // The resolver requires an asset to return the selected version. Only the
+    // selected GitHub record supplies the real download URL and digest.
+    const archive = `kova-v${version}-${target.id}.${target.archiveFormat}`;
+    catalog.push({
+      version,
+      channel: record.prerelease === true ? 'nightly' : (record.channel ?? record.distTag ?? record.dist_tag),
+      asset: {
+        target: target.id,
+        archive,
+        sha256: selectionDigest,
+        url: 'https://example.invalid/',
+      },
+      checksums: { [archive]: selectionDigest },
     });
+    recordsByVersion.set(version, record);
   }
 
-  if (selector.kind === 'wildcard') {
-    const stable = candidates.filter((candidate) => !candidate.prerelease);
-
-    if (stable.length > 0) {
-      candidates.splice(0, candidates.length, ...stable);
-    }
-  }
-
-  candidates.sort((left, right) => compareSemver(right.version, left.version));
-
-  if (candidates.length > 1 && compareSemver(candidates[0].version, candidates[1].version) === 0) {
-    throw new KovaError(KOVA_ERROR_CODES.INVALID_VERSION, 'Kova release index contains an ambiguous matching release.', {
-      details: { versions: [candidates[0].version, candidates[1].version] },
-    });
-  }
-
-  return candidates[0].record;
+  const { version } = resolveReleaseManifest(catalog, target.id, undefined, { selector: selector.value });
+  return { version, record: recordsByVersion.get(version) };
 }
 
 function releaseVersionFromRecord(record) {
@@ -799,77 +746,6 @@ function syntheticReleaseAssets(version, record, checksums) {
   }
 
   return result;
-}
-
-function hasPrerelease(version) {
-  return version.split('+', 1)[0].includes('-');
-}
-
-function compareSemver(left, right) {
-  const leftParsed = parseComparableSemver(left);
-  const rightParsed = parseComparableSemver(right);
-
-  for (const field of ['major', 'minor', 'patch']) {
-    const compared = compareNumericText(leftParsed[field], rightParsed[field]);
-
-    if (compared !== 0) return compared;
-  }
-
-  if (leftParsed.prerelease.length === 0 && rightParsed.prerelease.length === 0) return 0;
-  if (leftParsed.prerelease.length === 0) return 1;
-  if (rightParsed.prerelease.length === 0) return -1;
-
-  const length = Math.max(leftParsed.prerelease.length, rightParsed.prerelease.length);
-
-  for (let index = 0; index < length; index += 1) {
-    const leftIdentifier = leftParsed.prerelease[index];
-    const rightIdentifier = rightParsed.prerelease[index];
-
-    if (leftIdentifier === undefined) return -1;
-    if (rightIdentifier === undefined) return 1;
-
-    const leftNumeric = /^\d+$/.test(leftIdentifier);
-    const rightNumeric = /^\d+$/.test(rightIdentifier);
-
-    if (leftNumeric && rightNumeric) {
-      const compared = compareNumericText(leftIdentifier, rightIdentifier);
-      if (compared !== 0) return compared;
-      continue;
-    }
-
-    if (leftNumeric !== rightNumeric) return leftNumeric ? -1 : 1;
-
-    const compared = leftIdentifier < rightIdentifier ? -1 : leftIdentifier > rightIdentifier ? 1 : 0;
-    if (compared !== 0) return compared;
-  }
-
-  return 0;
-}
-
-function parseComparableSemver(version) {
-  const match = /^([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(version);
-
-  if (match === null) {
-    throw new KovaError(KOVA_ERROR_CODES.INVALID_VERSION, 'Kova release version must be exact SemVer.');
-  }
-
-  return {
-    major: match[1],
-    minor: match[2],
-    patch: match[3],
-    prerelease: match[4]?.split('.') ?? [],
-  };
-}
-
-function compareNumericText(left, right) {
-  const normalizedLeft = left.replace(/^0+/, '') || '0';
-  const normalizedRight = right.replace(/^0+/, '') || '0';
-
-  if (normalizedLeft.length !== normalizedRight.length) {
-    return normalizedLeft.length < normalizedRight.length ? -1 : 1;
-  }
-
-  return normalizedLeft < normalizedRight ? -1 : normalizedLeft > normalizedRight ? 1 : 0;
 }
 
 async function ensureReleaseArchive({ release, inputs, env, dependencies, layout }) {
@@ -936,98 +812,99 @@ function targetDescriptorFor(target) {
   return KOVA_PLATFORMS[target];
 }
 
-async function inspectCachedInstallation(installDir, release, target, cacheEnabled) {
-  if (!cacheEnabled) return undefined;
+async function installVerifiedArchive({ release, target, archivePath, layout, cache, install }) {
+  const installAt = async (installDir) => validateInstallation(await install({
+    target: release.target,
+    archivePath,
+    installDir,
+    digest: release.digest,
+    version: release.version,
+  }), target);
+
+  if (!cache) {
+    return { ...await installAt(layout.installDir), cacheHit: false };
+  }
+
+  // Try published recovery directories first. The installer still verifies
+  // each candidate against the archive before it can be reused.
+  const directories = await findRecoveryDirectories(layout);
+
+  for (const installDir of [...directories, layout.installDir]) {
+    const status = await inspectCachedInstallation(installDir, release, target);
+
+    if (status === 'invalid' || (status === 'missing' && installDir !== layout.installDir)) continue;
+
+    try {
+      const installed = await installAt(installDir);
+      return {
+        ...installed,
+        cacheHit: status === 'candidate' && installed.executablePath === path.join(installDir, target.executable),
+      };
+    } catch (cause) {
+      if (!isInstallDirectoryCollision(cause, installDir)) throw cause;
+    }
+  }
+
+  // A published path can still be in use by another run. Recover at a vacant
+  // path and leave the previous installation in place.
+  const recoveryDir = path.join(layout.installsRoot, `${layout.cacheKey}.recovery-${randomUUID()}`);
+  return { ...await installAt(recoveryDir), cacheHit: false };
+}
+
+function isInstallDirectoryCollision(error, installDir) {
+  // The atomic installer preserves occupied directories and reports the
+  // underlying rename or rmdir error when publication collides.
+  return error instanceof KovaError && error.code === KOVA_ERROR_CODES.INVALID_ARGUMENT &&
+    error.details.installDir === installDir && ['rename', 'rmdir'].includes(error.cause?.syscall) &&
+    ['EEXIST', 'ENOTEMPTY', 'ENOTDIR', 'EISDIR'].includes(error.cause?.code);
+}
+
+async function inspectCachedInstallation(installDir, release, target) {
+  try {
+    if (!(await lstat(installDir)).isDirectory()) return 'invalid';
+  } catch (error) {
+    if (error.code === 'ENOENT') return 'missing';
+    throw error;
+  }
 
   const executablePath = path.join(installDir, target.executable);
+  const record = path.join(installDir, INSTALL_RECORD);
   const identity = JSON.stringify([target.id, release.version, release.digest]);
 
   try {
-    if (!(await lstat(installDir)).isDirectory()) return undefined;
-    if ((await readFile(path.join(installDir, INSTALL_RECORD), 'utf8')) !== identity) return undefined;
+    const recordInfo = await lstat(record);
+    if (!recordInfo.isFile() || recordInfo.size !== Buffer.byteLength(identity)) return 'invalid';
+    if ((await readFile(record, 'utf8')) !== identity) return 'invalid';
     const info = await lstat(executablePath);
 
-    if (!info.isFile() || info.nlink !== 1 || info.size === 0) return undefined;
-    if (process.platform !== 'win32' && ((info.mode & 0o7777) !== 0o755 || !(await accessible(executablePath)))) {
-      return undefined;
+    if (!info.isFile() || info.nlink !== 1 || info.size === 0) return 'invalid';
+    if (process.platform !== 'win32') {
+      if ((info.mode & 0o7777) !== 0o755) return 'invalid';
+      await access(executablePath, constants.X_OK);
     }
 
-    return { installDir, executablePath, hash: await hashFile(executablePath) };
+    return 'candidate';
   } catch (error) {
-    if (['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(error.code)) return undefined;
+    if (['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(error.code)) return 'invalid';
     throw error;
   }
 }
 
-async function findCachedInstallation(layout, release, target, cacheEnabled) {
-  if (!cacheEnabled) return undefined;
-
-  const primary = await inspectCachedInstallation(layout.installDir, release, target, true);
-
-  if (primary !== undefined) return primary;
-
+async function findRecoveryDirectories(layout) {
   let entries;
 
   try {
     entries = await readdir(layout.installsRoot, { withFileTypes: true });
   } catch (error) {
-    if (error.code === 'ENOENT') return undefined;
+    if (error.code === 'ENOENT') return [];
     throw error;
   }
 
   const prefix = `${layout.cacheKey}.recovery-`;
-  const recoveryDirectories = entries
+  return entries
     .filter((entry) => entry.isDirectory() && entry.name.startsWith(prefix))
     .map((entry) => path.join(layout.installsRoot, entry.name))
     .sort();
-
-  for (const installDir of recoveryDirectories) {
-    const cached = await inspectCachedInstallation(installDir, release, target, true);
-
-    if (cached !== undefined) return cached;
-  }
-
-  return undefined;
-}
-
-async function selectInstallDirectory(layout, cacheEnabled) {
-  if (!cacheEnabled) return layout.installDir;
-
-  try {
-    await lstat(layout.installDir);
-  } catch (error) {
-    if (error.code === 'ENOENT') return layout.installDir;
-    throw error;
-  }
-
-  return createRecoveryInstallDirectory(layout);
-}
-
-function createRecoveryInstallDirectory(layout) {
-  return path.join(layout.installsRoot, `${layout.cacheKey}.recovery-${randomUUID()}`);
-}
-
-async function quarantineInstallation(installDir) {
-  const quarantine = `${installDir}.invalid-${randomUUID()}`;
-
-  try {
-    await rename(installDir, quarantine);
-  } catch {
-    return;
-  }
-
-  try {
-    await rm(quarantine, { recursive: true, force: true });
-  } catch {}
-}
-
-async function accessible(file) {
-  try {
-    await access(file, constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 function validateInstallation(result, target) {
