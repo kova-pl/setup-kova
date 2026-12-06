@@ -1,9 +1,9 @@
 {
-  "name": "setup-kovar",
+  "name": "setup-kova",
   "version": "0.1.0",
   "private": true,
   "license": "Apache-2.0 OR MIT",
-  "description": "Official GitHub Action to install and cache the Kovar toolchain",
+  "description": "Official GitHub Action to install and cache the Kova toolchain",
   "type": "module",
   "scripts": {
     "test": "node --test test/*.test.mjs"

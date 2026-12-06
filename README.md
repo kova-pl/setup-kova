@@ -1,8 +1,8 @@
-# setup-kovar
+# setup-kova
 
-> **Experimental:** Kovar and its ecosystem packages are under active early development. APIs, syntax, tooling, and binary formats may change without notice and are not yet recommended for production use.
+> **Experimental:** Kova and its ecosystem packages are under active early development. APIs, syntax, tooling, and binary formats may change without notice and are not yet recommended for production use.
 
-`kovar-lang/setup-kovar` is the official GitHub Action for installing, verifying, and caching prebuilt Kovar toolchains in CI workflows. It aims to provide reproducible, cross-platform toolchain setup with checksum verification and predictable version selection.
+`kova-pl/setup-kova` is the official GitHub Action for installing, verifying, and caching prebuilt Kova toolchains in CI workflows. It aims to provide reproducible, cross-platform toolchain setup with checksum verification and predictable version selection.
 
 ## License
 
