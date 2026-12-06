@@ -1,5 +1,5 @@
-import { constants, createReadStream, createWriteStream } from 'node:fs';
-import { access, copyFile, lstat, mkdir, readFile, readdir, rename, rm } from 'node:fs/promises';
+import { createReadStream, createWriteStream } from 'node:fs';
+import { copyFile, lstat, mkdir, readFile, readdir, rename, rm } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { Readable } from 'node:stream';
@@ -891,7 +891,10 @@ async function installVerifiedArchive({ release, target, archivePath, layout, ca
       const installed = await installAt(installDir);
       return {
         ...installed,
-        cacheHit: status === 'candidate' && installed.executablePath === path.join(installDir, target.executable),
+        cacheHit: status === 'candidate' && [
+          path.join(installDir, target.executable),
+          path.join(installDir, 'bin', target.executable),
+        ].includes(installed.executablePath),
       };
     } catch (cause) {
       if (!isInstallDirectoryCollision(cause, installDir)) throw cause;
@@ -920,22 +923,13 @@ async function inspectCachedInstallation(installDir, release, target) {
     throw error;
   }
 
-  const executablePath = path.join(installDir, target.executable);
   const record = path.join(installDir, INSTALL_RECORD);
   const identity = JSON.stringify([target.id, release.version, release.digest]);
 
   try {
     const recordInfo = await lstat(record);
-    if (!recordInfo.isFile() || recordInfo.size !== Buffer.byteLength(identity)) return 'invalid';
+    if (!recordInfo.isFile() || recordInfo.nlink !== 1 || recordInfo.size !== Buffer.byteLength(identity)) return 'invalid';
     if ((await readFile(record, 'utf8')) !== identity) return 'invalid';
-    const info = await lstat(executablePath);
-
-    if (!info.isFile() || info.nlink !== 1 || info.size === 0) return 'invalid';
-    if (process.platform !== 'win32') {
-      if ((info.mode & 0o7777) !== 0o755) return 'invalid';
-      await access(executablePath, constants.X_OK);
-    }
-
     return 'candidate';
   } catch (error) {
     if (['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(error.code)) return 'invalid';

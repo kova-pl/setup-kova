@@ -1,18 +1,15 @@
-import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants, createReadStream, existsSync } from 'node:fs';
-import { access, chmod, copyFile, lstat, mkdir, mkdtemp, readFile, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
+import { access, copyFile, lstat, mkdir, mkdtemp, readdir, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { promisify } from 'node:util';
+import { extractKovaArchive } from './archive.mjs';
 import { normalizeKovaDigest, parseKovaVersion, verifyKovaDigest } from './manifest.mjs';
 import { KOVA_ERROR_CODES, KOVA_PLATFORMS, KovaError } from './platform.mjs';
 
-const execFileAsync = promisify(execFile);
 const INSTALL_RECORD = '.kova-install';
-const EXECUTABLE_MODE = 0o755;
 
 /**
- * Resolve the tar executable used to inspect and extract a Kova archive.
+ * Resolve the system tar executable.
  *
  * Windows ships bsdtar in System32, while a GNU tar earlier on `PATH` can
  * reject Windows archive paths. Prefer the system bsdtar when available and
@@ -40,26 +37,6 @@ export function resolveTarCommand({
   } catch {
     return 'tar';
   }
-}
-
-function tarInvocation(archive, destination, windows) {
-  const resolvedArchive = windows ? path.resolve(archive) : archive;
-  const resolvedDestination = windows ? path.resolve(destination) : destination;
-  const archiveArgument = windows ? `./${path.basename(resolvedArchive)}` : resolvedArchive;
-
-  return {
-    archive: archiveArgument,
-    cwd: windows ? path.dirname(resolvedArchive) : resolvedDestination,
-    extraction: [
-      '-xf',
-      archiveArgument,
-      ...windows ? ['-C', resolvedDestination] : [],
-      '--no-recursion',
-      '--no-same-permissions',
-      '--no-same-owner',
-      '--',
-    ],
-  };
 }
 
 /** Version prefix for Kova toolchain cache keys. */
@@ -177,13 +154,12 @@ export function buildKovaCacheKey(input) {
 /**
  * Atomically install a verified Kova archive.
  *
- * Verify the staged archive against the expected digest before extracting its
- * executable. Compare cached executables against the staged executable before
- * reusing them. An occupied directory that fails validation is preserved if
- * it cannot be replaced atomically.
+ * Verify the staged archive before extracting it, then compare a cached
+ * installation against the complete staged tree before reuse. Preserve
+ * occupied directories that cannot be replaced atomically.
  *
  * @param {KovaAtomicInstallInput} input Installation request.
- * @returns {Promise<{ executablePath: string, installDir: string }>} Installed executable and directory.
+ * @returns {Promise<{ executablePath: string, installDir: string, keelcPath?: string }>} Installed toolchain paths.
  * @throws {KovaError} Invalid input, failed verification, or failed installation.
  */
 export async function atomicInstallKovaToolchain(input) {
@@ -218,8 +194,6 @@ export async function atomicInstallKovaToolchain(input) {
   const expectedDigest = normalizeKovaDigest(input.digest);
   const installDir = path.resolve(input.installDir);
   const parent = path.dirname(installDir);
-  const executablePath = path.join(installDir, platform.executable);
-  const result = { executablePath, installDir };
 
   if (parent === installDir) {
     throw new KovaError(KOVA_ERROR_CODES.INVALID_ARGUMENT, 'Kova install directory must have a parent directory.');
@@ -242,33 +216,20 @@ export async function atomicInstallKovaToolchain(input) {
 
     const candidate = path.join(staging, 'install');
     await mkdir(candidate);
-    const tool = platform.archiveFormat === 'zip' && process.platform !== 'win32'
-      ? 'unzip'
-      : resolveTarCommand();
-    await extractKovaExecutable(platform, archive, candidate, tool);
-    const executable = path.join(candidate, platform.executable);
-    const info = await lstat(executable);
+    const { executable, keelc } = await extractKovaArchive(platform, archive, candidate);
+    const result = { executablePath: path.join(installDir, executable), installDir };
+    if (keelc !== undefined) result.keelcPath = path.join(installDir, keelc);
 
-    if (!info.isFile() || info.nlink !== 1 || info.size === 0) {
-      throw new KovaError(KOVA_ERROR_CODES.INVALID_ARGUMENT, 'Kova archive executable must be a non-empty regular file.');
-    }
-
-    await chmod(executable, EXECUTABLE_MODE);
     const identity = JSON.stringify([platform.id, version?.value, digest]);
-    const checksum = await sha256File(executable);
-
-    // Derive the expected executable checksum from the verified archive. A
-    // cache entry controls both its local record and its executable bytes.
-    if (await hasVerifiedInstall(result, identity, checksum)) return result;
-
     await writeFile(path.join(candidate, INSTALL_RECORD), identity, { flag: 'wx' });
+    if (await hasVerifiedInstall(installDir, candidate)) return result;
 
     try {
       // A successful rename publishes a non-empty directory. Another writer's
       // rename cannot overwrite it, including through a path alias.
       await publishInstall(candidate, installDir);
     } catch (cause) {
-      if (await hasVerifiedInstall(result, identity, checksum)) return result;
+      if (await hasVerifiedInstall(installDir, candidate)) return result;
       throw new KovaError(KOVA_ERROR_CODES.INVALID_ARGUMENT, 'Could not publish the verified Kova installation.', {
         cause,
         details: { installDir },
@@ -320,62 +281,41 @@ async function publishInstall(candidate, installDir) {
   }
 }
 
-async function hasVerifiedInstall({ installDir, executablePath }, identity, checksum) {
-  const record = path.join(installDir, INSTALL_RECORD);
-
+async function hasVerifiedInstall(installDir, candidate) {
   try {
-    if (!(await lstat(installDir)).isDirectory()) return false;
-    const recordInfo = await lstat(record);
-    if (!recordInfo.isFile() || recordInfo.size !== Buffer.byteLength(identity)) return false;
-    if (await readFile(record, 'utf8') !== identity) return false;
-
-    const executable = await lstat(executablePath);
-    if (!executable.isFile() || executable.nlink !== 1 || executable.size === 0) return false;
-    if (process.platform !== 'win32') {
-      if ((executable.mode & 0o7777) !== EXECUTABLE_MODE) return false;
-      await access(executablePath, constants.X_OK);
-    }
-
-    return await sha256File(executablePath) === checksum;
+    return await matchesStagedTree(installDir, candidate);
   } catch (error) {
     if (['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(error.code)) return false;
     throw error;
   }
 }
 
+async function matchesStagedTree(actual, expected) {
+  const expectedInfo = await lstat(expected);
+  const actualInfo = await lstat(actual);
+  if (expectedInfo.isDirectory()) {
+    if (!actualInfo.isDirectory()) return false;
+    const expectedNames = await readdir(expected);
+    const actualNames = new Set(await readdir(actual));
+    if (expectedNames.length !== actualNames.size) return false;
+    for (const name of expectedNames) {
+      if (!actualNames.has(name) || !(await matchesStagedTree(path.join(actual, name), path.join(expected, name)))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  if (!actualInfo.isFile() || actualInfo.nlink !== 1 || actualInfo.size !== expectedInfo.size) return false;
+  if (process.platform !== 'win32') {
+    if ((actualInfo.mode & 0o7777) !== (expectedInfo.mode & 0o7777)) return false;
+    if (expectedInfo.mode & 0o111) await access(actual, constants.X_OK);
+  }
+  return await sha256File(actual) === await sha256File(expected);
+}
+
 async function sha256File(file) {
   const hash = createHash('sha256');
   for await (const chunk of createReadStream(file)) hash.update(chunk);
   return hash.digest('hex');
-}
-
-async function extractKovaExecutable(platform, archive, destination, tool) {
-  const useUnzip = platform.archiveFormat === 'zip' && process.platform !== 'win32';
-  const windowsTar = !useUnzip && process.platform === 'win32';
-  const invocation = tarInvocation(archive, destination, windowsTar);
-  const archiveArgument = invocation.archive;
-  const env = { ...process.env };
-  for (const key of ['TAR_OPTIONS', 'UNZIP', 'UNZIPOPT', 'ZIPINFO', 'ZIPINFOOPT']) delete env[key];
-  const options = { cwd: invocation.cwd, env, windowsHide: true };
-
-  try {
-    const { stdout } = await execFileAsync(tool, useUnzip ? ['-Z', '-1', archiveArgument] : ['-tf', archiveArgument], options);
-    // Select the executable at the archive root, including tar's ./ spelling.
-    // No other archive paths or link targets are used as extraction arguments.
-    const entries = stdout.split(/\r?\n/).filter((entry) => entry.replace(/^(?:\.\/)+/, '') === platform.executable);
-    if (entries.length !== 1) {
-      throw new KovaError(KOVA_ERROR_CODES.INVALID_ARGUMENT, 'Kova archive must contain exactly one executable at its root.', {
-        details: { executable: platform.executable },
-      });
-    }
-
-    const [entry] = entries;
-    const args = useUnzip
-      ? ['-oq', archiveArgument, entry]
-      : [...invocation.extraction, entry];
-    await execFileAsync(tool, args, options);
-  } catch (cause) {
-    if (cause instanceof KovaError) throw cause;
-    throw new KovaError(KOVA_ERROR_CODES.INVALID_ARGUMENT, 'Could not extract the Kova executable.', { cause });
-  }
 }
