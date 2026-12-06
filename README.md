@@ -2,7 +2,32 @@
 
 > **Experimental:** Kova and its ecosystem packages are under active early development. APIs, syntax, tooling, and binary formats may change without notice and are not yet recommended for production use.
 
-`kova-pl/setup-kova` is the official GitHub Action for installing, verifying, and caching prebuilt Kova toolchains in CI workflows. It aims to provide reproducible, cross-platform toolchain setup with checksum verification and predictable version selection.
+`kova-pl/setup-kova` is the official GitHub Action for installing, verifying, and caching prebuilt Kova toolchains from [`kova-pl/kova`](https://github.com/kova-pl/kova).
+
+## Usage
+
+```yaml
+- uses: kova-pl/setup-kova@v0
+  with:
+    version: "0.4.3"
+```
+
+Use `version` for an exact release or a floating selector such as `latest`, `nightly`, or `0.4.x`. Use `channel` for `latest` or `nightly` instead of `version`. Checksums are verified before installation, and caching is enabled by default.
+
+## Inputs
+
+| Input | Description |
+| --- | --- |
+| `version` | Version selector. Defaults to `latest`. Cannot be combined with `channel`. |
+| `channel` | Release channel: `latest` or `nightly`. Cannot be combined with `version`. |
+| `cache` | Restore and save the verified toolchain cache. Defaults to `true`. |
+| `token` | Optional GitHub token for release API requests. |
+
+The action exposes `version`, `target`, `digest`, `kova-path`, and `cache-hit` outputs.
+
+## Release Verification
+
+See [RELEASE_CHECKLIST.md](./RELEASE_CHECKLIST.md) for tag verification, post-release smoke testing, and rollback guidance.
 
 ## License
 
