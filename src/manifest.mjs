@@ -1388,7 +1388,7 @@ function compareKovaVersions(left, right) {
 
   for (const key of ['major', 'minor', 'patch']) {
     if (a[key] !== b[key]) {
-      return a[key] < b[key] ? -1 : 1;
+      return BigInt(a[key]) < BigInt(b[key]) ? -1 : 1;
     }
   }
 
