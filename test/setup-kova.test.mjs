@@ -68,6 +68,20 @@ function releaseManifest(digest = DIGEST, version = VERSION) {
     checksums: [`${digest}  ${archiveName(version)}`],
   };
 }
+function releaseFromTag(tag, digest = DIGEST) {
+  const version = tag.replace(/^(?:release\/v|v)/, '');
+  return {
+    tag_name: tag,
+    assets: [{
+      name: archiveName(version),
+      digest: `sha256:${digest}`,
+      browser_download_url: `https://github.com/kova-pl/kova/releases/download/v${version}/${archiveName(version)}`,
+    }],
+  };
+}
+function releaseTagApiUrl(tag) {
+  return `https://api.github.com/repos/kova-pl/kova/releases/tags/${encodeURIComponent(tag)}`;
+}
 async function writeArchive(directory, version = VERSION) {
   const executable = path.join(directory, TARGET.executable);
   await writeFile(executable, '#!/bin/sh\necho kova\n', { mode: 0o755 });
@@ -195,23 +209,32 @@ test('parseKovaActionInputs validates selectors and applies defaults', () => {
   assert.equal(exact.cache, false);
   assert.equal(exact.token, 'secret');
 
+  for (const tag of ['v0.4.3', 'release/v0.4.3']) {
+    const tagged = parseKovaActionInputs({ ...env, INPUT_VERSION: tag });
+    assert.deepEqual(tagged.version, { value: '0.4.3', floating: false, kind: 'exact', tag });
+  }
+
   assert.throws(() => parseKovaActionInputs({ ...env, INPUT_CACHE: 'yes' }), (error) =>
     error instanceof KovaError && error.code === KOVA_ERROR_CODES.INVALID_ACTION_INPUT);
   assert.throws(() => parseKovaActionInputs({ ...env, INPUT_VERSION: '0.4.3', INPUT_CHANNEL: 'latest' }), (error) =>
     error instanceof KovaError && error.code === KOVA_ERROR_CODES.INVALID_ACTION_INPUT);
   assert.throws(() => parseKovaActionInputs({ ...env, INPUT_CHANNEL: 'canary' }), (error) =>
     error instanceof KovaError && error.code === KOVA_ERROR_CODES.INVALID_ACTION_INPUT);
+  assert.throws(() => parseKovaActionInputs({ ...env, INPUT_VERSION: 'v0.4.x' }), (error) =>
+    error instanceof KovaError && error.code === KOVA_ERROR_CODES.INVALID_VERSION);
 });
 
 test('cache contracts bind target, exact version and digest', () => {
   const key = buildKovaCacheKey({ target: TARGET.id, version: VERSION, digest: DIGEST });
+  const cacheRoot = path.join(tmpdir(), 'setup-kova-cache-contract');
+  const toolCacheRoot = path.join(tmpdir(), 'setup-kova-tool-cache-contract');
 
   assert.match(key, /^kova-v1-/);
   assert.notEqual(key, buildKovaCacheKey({ target: 'linux-aarch64', version: VERSION, digest: DIGEST }));
   assert.notEqual(key, buildKovaCacheKey({ target: TARGET.id, version: '0.4.4', digest: DIGEST }));
   assert.notEqual(key, buildKovaCacheKey({ target: TARGET.id, version: VERSION, digest: OTHER_DIGEST }));
-  assert.equal(resolveKovaCacheDir({ KOVA_CACHE_DIR: '/tmp/kova' }), path.join('/tmp/kova', '.kova-cache'));
-  assert.equal(resolveKovaCacheDir({ RUNNER_TOOL_CACHE: '/tmp/toolcache' }), path.join('/tmp/toolcache', '.kova-cache'));
+  assert.equal(resolveKovaCacheDir({ KOVA_CACHE_DIR: cacheRoot }), path.join(cacheRoot, '.kova-cache'));
+  assert.equal(resolveKovaCacheDir({ RUNNER_TOOL_CACHE: toolCacheRoot }), path.join(toolCacheRoot, '.kova-cache'));
 });
 
 test('applyKovaActionResult writes one PATH line and exact outputs', async () => {
@@ -277,6 +300,172 @@ test('runKovaAction resolves release, writes success outputs and PATH', async ()
     ]);
     assert.deepEqual(appended.map(([file]) => file), [workspace.pathFile, workspace.outputFile, workspace.outputFile, workspace.outputFile, workspace.outputFile, workspace.outputFile]);
     assert.ok(release.archive.endsWith('tar.gz'));
+  } finally {
+    await cleanup(workspace.root);
+  }
+});
+
+test('explicit release tags are queried once and normalize prerelease and build metadata', async () => {
+  const workspace = await makeWorkspace();
+  const cases = [
+    ['v0.4.3', '0.4.3'],
+    ['release/v0.4.3', '0.4.3'],
+    ['release/v0.4.3-rc.1+build.7', '0.4.3-rc.1+build.7'],
+  ];
+
+  try {
+    for (const [tag, version] of cases) {
+      const calls = [];
+      const { report } = await runWith(workspace, {
+        fetch: async (url) => {
+          calls.push(url);
+          return { status: 200, headers: {}, url, body: JSON.stringify(releaseFromTag(tag)) };
+        },
+        installRelease: async ({ release }) => ({
+          ...release,
+          executablePath: path.join(workspace.cacheDir, release.version, 'kova'),
+          cacheHit: false,
+        }),
+      }, { INPUT_VERSION: tag });
+
+      assert.deepEqual(calls, [releaseTagApiUrl(tag)]);
+      assert.equal(report.version, version);
+    }
+  } finally {
+    await cleanup(workspace.root);
+  }
+});
+
+test('a bare version queries the v tag first and stops after a successful lookup', async () => {
+  const workspace = await makeWorkspace();
+  const calls = [];
+
+  try {
+    const { report } = await runWith(workspace, {
+      fetch: async (url) => {
+        calls.push(url);
+        return { status: 200, headers: {}, url, body: JSON.stringify(releaseFromTag(`v${VERSION}`)) };
+      },
+      installRelease: async ({ release }) => ({
+        ...release,
+        executablePath: path.join(workspace.cacheDir, release.version, 'kova'),
+      }),
+    }, { INPUT_VERSION: VERSION });
+
+    assert.deepEqual(calls, [releaseTagApiUrl(`v${VERSION}`)]);
+    assert.equal(report.version, VERSION);
+  } finally {
+    await cleanup(workspace.root);
+  }
+});
+
+test('a bare version falls back to the release/v tag only after a 404', async () => {
+  const workspace = await makeWorkspace();
+  const calls = [];
+  const vUrl = releaseTagApiUrl(`v${VERSION}`);
+  const releaseUrl = releaseTagApiUrl(`release/v${VERSION}`);
+
+  try {
+    const { report } = await runWith(workspace, {
+      fetch: async (url) => {
+        calls.push(url);
+        if (url === vUrl) return { status: 404, headers: {}, url, body: 'not found' };
+        assert.equal(url, releaseUrl);
+        return { status: 200, headers: {}, url, body: JSON.stringify(releaseFromTag(`release/v${VERSION}`)) };
+      },
+      installRelease: async ({ release }) => ({
+        ...release,
+        executablePath: path.join(workspace.cacheDir, release.version, 'kova'),
+      }),
+    }, { INPUT_VERSION: VERSION });
+
+    assert.deepEqual(calls, [vUrl, releaseUrl]);
+    assert.equal(report.version, VERSION);
+  } finally {
+    await cleanup(workspace.root);
+  }
+});
+
+test('release tag lookup failures do not fall back unless the first bare-version lookup is 404', async () => {
+  const workspace = await makeWorkspace();
+  const vUrl = releaseTagApiUrl(`v${VERSION}`);
+  const releaseUrl = releaseTagApiUrl(`release/v${VERSION}`);
+  const scenarios = [
+    { input: `v${VERSION}`, status: 404, expected: [vUrl], code: KOVA_ERROR_CODES.INVALID_VERSION },
+    { input: `release/v${VERSION}`, status: 404, expected: [releaseUrl], code: KOVA_ERROR_CODES.INVALID_VERSION },
+    { input: VERSION, status: 404, expected: [vUrl, releaseUrl], code: KOVA_ERROR_CODES.INVALID_VERSION },
+    { input: VERSION, status: 500, expected: [vUrl], code: KOVA_ERROR_CODES.INVALID_ACTION_INPUT },
+  ];
+
+  try {
+    for (const scenario of scenarios) {
+      const calls = [];
+      let installed = false;
+
+      await assert.rejects(runWith(workspace, {
+        fetch: async (url) => {
+          calls.push(url);
+          return { status: scenario.status, headers: {}, url, body: 'error' };
+        },
+        installRelease: async () => {
+          installed = true;
+          throw new Error('unexpected installation');
+        },
+      }, { INPUT_VERSION: scenario.input }), (error) => error.code === scenario.code);
+
+      assert.deepEqual(calls, scenario.expected);
+      assert.equal(installed, false);
+    }
+  } finally {
+    await cleanup(workspace.root);
+  }
+});
+
+test('the returned release tag must match the exact tag queried, including after fallback', async () => {
+  const workspace = await makeWorkspace();
+  const vUrl = releaseTagApiUrl(`v${VERSION}`);
+  const releaseUrl = releaseTagApiUrl(`release/v${VERSION}`);
+  const scenarios = [
+    {
+      input: `v${VERSION}`,
+      responses: { [vUrl]: { status: 200, tag: `release/v${VERSION}` } },
+      expected: [vUrl],
+    },
+    {
+      input: VERSION,
+      responses: {
+        [vUrl]: { status: 404 },
+        [releaseUrl]: { status: 200, tag: `v${VERSION}` },
+      },
+      expected: [vUrl, releaseUrl],
+    },
+  ];
+
+  try {
+    for (const scenario of scenarios) {
+      const calls = [];
+      let installed = false;
+
+      await assert.rejects(runWith(workspace, {
+        fetch: async (url) => {
+          calls.push(url);
+          const response = scenario.responses[url];
+          return {
+            status: response.status,
+            headers: {},
+            url,
+            body: response.tag === undefined ? 'not found' : JSON.stringify(releaseFromTag(response.tag)),
+          };
+        },
+        installRelease: async () => {
+          installed = true;
+          throw new Error('unexpected installation');
+        },
+      }, { INPUT_VERSION: scenario.input }), (error) => error.code === KOVA_ERROR_CODES.INVALID_VERSION);
+
+      assert.deepEqual(calls, scenario.expected);
+      assert.equal(installed, false);
+    }
   } finally {
     await cleanup(workspace.root);
   }

@@ -1,0 +1,232 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      toolchain_tag:
+        description: Exact published Kova tag (v0.4.3 or release/v0.4.3)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Node 20 (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: macos-arm64
+            node_platform: darwin
+            node_arch: arm64
+          - runner: ubuntu-24.04
+            target: linux-x86_64
+            node_platform: linux
+            node_arch: x64
+          - runner: ubuntu-24.04-arm
+            target: linux-aarch64
+            node_platform: linux
+            node_arch: arm64
+          - runner: windows-2022
+            target: windows-x86_64
+            node_platform: win32
+            node_arch: x64
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Validate native Node platform and Kova target
+        shell: bash
+        env:
+          EXPECTED_TARGET: ${{ matrix.target }}
+          EXPECTED_NODE_PLATFORM: ${{ matrix.node_platform }}
+          EXPECTED_NODE_ARCH: ${{ matrix.node_arch }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { KOVA_PLATFORMS, resolveKovaTarget } from './src/platform.mjs';
+
+          const expected = {
+            target: process.env.EXPECTED_TARGET,
+            platform: process.env.EXPECTED_NODE_PLATFORM,
+            arch: process.env.EXPECTED_NODE_ARCH,
+          };
+          const actual = { platform: process.platform, arch: process.arch };
+
+          if (actual.platform !== expected.platform || actual.arch !== expected.arch) {
+            throw new Error(
+              `runner reported ${actual.platform}/${actual.arch}; expected ${expected.platform}/${expected.arch} for ${expected.target}`,
+            );
+          }
+
+          const descriptor = KOVA_PLATFORMS[expected.target];
+          const resolved = resolveKovaTarget(actual.platform, actual.arch);
+
+          if (
+            descriptor === undefined ||
+            descriptor.nodePlatform !== expected.platform ||
+            descriptor.nodeArch !== expected.arch ||
+            resolved.id !== expected.target
+          ) {
+            throw new Error(
+              `resolved ${resolved.id} for ${actual.platform}/${actual.arch}; expected ${expected.target}`,
+            );
+          }
+
+          console.log(`Validated ${actual.platform}/${actual.arch} -> ${resolved.id} (${resolved.triple})`);
+          NODE
+
+      - name: Run full test suite
+        shell: bash
+        run: node --test test/*.test.mjs
+
+  release-smoke:
+    name: Published toolchain smoke
+    if: github.event_name == 'workflow_dispatch'
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Resolve exact toolchain tag
+        id: toolchain
+        shell: bash
+        env:
+          TOOLCHAIN_TAG: ${{ inputs.toolchain_tag }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { appendFile } from 'node:fs/promises';
+          import { parseKovaActionInputs } from './src/index.mjs';
+
+          const tag = (process.env.TOOLCHAIN_TAG ?? '').trim();
+          let inputs;
+
+          try {
+            inputs = parseKovaActionInputs({ INPUT_VERSION: tag });
+          } catch (cause) {
+            throw new Error(
+              `toolchain_tag must be an exact release tag such as v0.4.3 or release/v0.4.3: ${tag}`,
+              { cause },
+            );
+          }
+
+          if (inputs.version.kind !== 'exact' || inputs.version.tag !== tag) {
+            throw new Error(
+              `toolchain_tag must be an exact release tag such as v0.4.3 or release/v0.4.3: ${tag}`,
+            );
+          }
+
+          await appendFile(
+            process.env.GITHUB_OUTPUT,
+            `version=${inputs.version.value}\ntag=${inputs.version.tag}\n`,
+          );
+          NODE
+
+      - name: Install published toolchain with checked-out action
+        id: kova
+        uses: ./
+        with:
+          version: ${{ steps.toolchain.outputs.tag }}
+          cache: 'false'
+          token: ${{ github.token }}
+
+      - name: Verify published toolchain and complete version
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ steps.toolchain.outputs.version }}
+          EXPECTED_TARGET: linux-x86_64
+          ACTUAL_VERSION: ${{ steps.kova.outputs.version }}
+          ACTUAL_TARGET: ${{ steps.kova.outputs.target }}
+          ACTUAL_DIGEST: ${{ steps.kova.outputs.digest }}
+          ACTUAL_CACHE_HIT: ${{ steps.kova.outputs.cache-hit }}
+          KOVA_PATH: ${{ steps.kova.outputs.kova-path }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { execFile } from 'node:child_process';
+          import { constants } from 'node:fs';
+          import { access, stat } from 'node:fs/promises';
+          import path from 'node:path';
+          import { promisify } from 'node:util';
+          import { parseKovaVersion } from './src/manifest.mjs';
+
+          const expectedVersion = process.env.EXPECTED_VERSION;
+          const expectedTarget = process.env.EXPECTED_TARGET;
+          const actualVersion = process.env.ACTUAL_VERSION;
+          const actualTarget = process.env.ACTUAL_TARGET;
+          const digest = process.env.ACTUAL_DIGEST;
+          const cacheHit = process.env.ACTUAL_CACHE_HIT;
+          const executable = process.env.KOVA_PATH;
+
+          const expected = parseKovaVersion(expectedVersion);
+          if (expected.kind !== 'exact' || expected.value !== expectedVersion) {
+            throw new Error(`Resolved version is not exact: ${expectedVersion}`);
+          }
+          if (actualVersion !== expectedVersion) {
+            throw new Error(`Action installed ${actualVersion}; expected ${expectedVersion}`);
+          }
+          if (actualTarget !== expectedTarget) {
+            throw new Error(`Action selected ${actualTarget}; expected ${expectedTarget}`);
+          }
+          if (!/^[a-f0-9]{64}$/.test(digest ?? '')) {
+            throw new Error(`Action returned an invalid SHA-256 digest: ${digest}`);
+          }
+          if (cacheHit !== 'false') {
+            throw new Error(`Expected a fresh download, but cache-hit was ${cacheHit}`);
+          }
+          if (!executable || !path.isAbsolute(executable)) {
+            throw new Error(`Action did not return an absolute kova-path: ${executable}`);
+          }
+
+          const info = await stat(executable);
+          if (!info.isFile()) {
+            throw new Error(`kova-path is not a file: ${executable}`);
+          }
+          await access(executable, constants.X_OK);
+
+          const { stdout, stderr } = await promisify(execFile)(executable, ['--version']);
+          const versionOutput = `${stdout}\n${stderr}`;
+          const semver = String.raw`(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?`;
+          const versionPattern = new RegExp(
+            String.raw`(?:^|[^0-9A-Za-z_.+-])v?(${semver})(?=$|[^0-9A-Za-z_.+-])`,
+            'g',
+          );
+          const reportedVersions = [...versionOutput.matchAll(versionPattern)].map((match) => match[1]);
+
+          if (reportedVersions.length !== 1) {
+            throw new Error(
+              `Expected exactly one version in kova --version output, found ${reportedVersions.length}: ${versionOutput.trim()}`,
+            );
+          }
+
+          const reported = parseKovaVersion(reportedVersions[0]);
+          if (reported.kind !== 'exact' || reported.value !== expectedVersion) {
+            throw new Error(
+              `kova --version reported ${reportedVersions[0]}; expected ${expectedVersion}: ${versionOutput.trim()}`,
+            );
+          }
+
+          console.log(
+            `Verified Kova ${expectedVersion} for ${actualTarget} at ${executable} with SHA-256 ${digest}`,
+          );
+          NODE

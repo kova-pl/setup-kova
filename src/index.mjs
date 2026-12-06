@@ -61,10 +61,12 @@ const MAX_RELEASE_PAGES = 1000;
 const INSTALL_RECORD = '.kova-install';
 const CACHE_ARCHIVE_DIR = 'archives';
 const CACHE_INSTALL_DIR = 'installs';
+const RELEASE_TAG_PREFIX = 'release/v';
+const VERSION_TAG_PREFIX = 'v';
 
 /**
  * @typedef {object} KovaActionInputs
- * @property {ReturnType<typeof parseKovaVersion>} version Parsed version or channel selector.
+ * @property {ReturnType<typeof parseKovaVersion> & { tag?: string }} version Parsed version or channel selector.
  * @property {boolean} cache Whether local toolchain caching is enabled.
  * @property {string|undefined} token Optional GitHub token for release API requests.
  */
@@ -194,7 +196,8 @@ export async function applyKovaActionResult(result, env, appendFile) {
 /**
  * Parse GitHub Action inputs from the process environment.
  *
- * `version` and `channel` are mutually exclusive. When neither is supplied,
+ * `version` and `channel` are mutually exclusive. Exact versions may carry an
+ * explicit `v` or `release/v` tag prefix. When neither input is supplied,
  * `latest` is selected. An empty cache input uses its default.
  *
  * @param {Record<string, string|undefined>} [env] Environment mapping.
@@ -219,7 +222,7 @@ export function parseKovaActionInputs(env = process.env) {
     });
   }
 
-  const version = parseKovaVersion(channelInput ?? versionInput ?? 'latest');
+  const version = parseKovaActionVersion(channelInput ?? versionInput ?? 'latest');
   const cache = parseActionBoolean(readActionInput(env, ['INPUT_CACHE']) ?? 'true', KOVA_ACTION_INPUTS.CACHE);
   const token = readActionInput(env, ['INPUT_TOKEN']);
 
@@ -475,11 +478,12 @@ async function fetchDefaultRelease({ inputs, target, env, dependencies }) {
   const apiUrl = readGitHubApiUrl(env);
   const selector = inputs.version;
   const payload = selector.kind === 'exact'
-    ? await requestJson({
-      url: `${apiUrl}/repos/${repository}/releases/tags/v${selector.value}`,
+    ? await fetchExactReleasePayload({
+      apiUrl,
+      repository,
+      selector,
       token: inputs.token,
       transport,
-      maxBytes: MAX_RELEASE_DOCUMENT_BYTES,
     })
     : await requestReleaseCatalog({
       apiUrl,
@@ -547,6 +551,51 @@ async function fetchDefaultRelease({ inputs, target, env, dependencies }) {
   }
 
   return resolveReleaseManifest(manifest, target.id, checksums, { selector: version });
+}
+
+async function fetchExactReleasePayload({ apiUrl, repository, selector, token, transport }) {
+  const tags = selector.tag === undefined
+    ? [`${VERSION_TAG_PREFIX}${selector.value}`, `${RELEASE_TAG_PREFIX}${selector.value}`]
+    : [selector.tag];
+
+  for (let index = 0; index < tags.length; index += 1) {
+    const tag = tags[index];
+
+    try {
+      const payload = await requestJson({
+        url: `${apiUrl}/repos/${repository}/releases/tags/${encodeURIComponent(tag)}`,
+        token,
+        transport,
+        maxBytes: MAX_RELEASE_DOCUMENT_BYTES,
+      });
+
+      assertReleaseTag(payload, tag);
+      return payload;
+    } catch (error) {
+      if (selector.tag === undefined && index === 0 && isMissingReleaseTag(error)) continue;
+      throw error;
+    }
+  }
+
+  throw new KovaError(KOVA_ERROR_CODES.INVALID_VERSION, 'Kova release tag lookup did not return a release.');
+}
+
+function assertReleaseTag(payload, expected) {
+  const actual = payload !== null && typeof payload === 'object' && !Array.isArray(payload)
+    ? payload.tag_name
+    : undefined;
+
+  if (actual !== expected) {
+    throw new KovaError(KOVA_ERROR_CODES.INVALID_VERSION, 'Kova release tag does not match the requested tag.', {
+      details: { expected, actual },
+    });
+  }
+}
+
+function isMissingReleaseTag(error) {
+  return error instanceof KovaError &&
+    error.code === KOVA_ERROR_CODES.INVALID_VERSION &&
+    error.details?.status === 404;
 }
 
 async function requestReleaseCatalog({ apiUrl, repository, token, transport }) {
@@ -625,13 +674,9 @@ function bindManifestToRelease(manifest, version) {
 
     const raw = manifest[name];
     const text = typeof raw === 'string' ? raw.trim() : '';
-    const parsed = parseKovaVersion(text.startsWith('v') ? text.slice(1) : text);
+    const normalized = normalizeReleaseTag(text);
 
-    if (parsed.kind !== 'exact') {
-      throw new KovaError(KOVA_ERROR_CODES.INVALID_VERSION, 'Kova release manifest version must be exact.');
-    }
-
-    if (!declared.includes(parsed.value)) declared.push(parsed.value);
+    if (!declared.includes(normalized)) declared.push(normalized);
   }
 
   if (declared.length > 1) {
@@ -696,13 +741,7 @@ function releaseVersionFromRecord(record) {
     throw new KovaError(KOVA_ERROR_CODES.INVALID_VERSION, 'Kova release index entry is missing a version tag.');
   }
 
-  const version = parseKovaVersion(raw.trim().replace(/^v/, ''));
-
-  if (version.kind !== 'exact') {
-    throw new KovaError(KOVA_ERROR_CODES.INVALID_VERSION, 'Kova release index entry must contain an exact SemVer version.');
-  }
-
-  return version.value;
+  return normalizeReleaseTag(raw);
 }
 
 function findReleaseAsset(record, name) {
@@ -1028,7 +1067,7 @@ async function requestWithRedirects({ url, token, transport }) {
     if (response.status === 404) {
       await cancelResponseBody(response);
       throw new KovaError(KOVA_ERROR_CODES.INVALID_VERSION, 'Kova release request returned 404.', {
-        details: { url: current },
+        details: { status: response.status, url: current },
       });
     }
 
@@ -1239,6 +1278,45 @@ function readActionInput(env, names) {
   }
 
   return undefined;
+}
+
+function parseKovaActionVersion(value) {
+  if (typeof value !== 'string') return parseKovaVersion(value);
+
+  const tag = value.trim();
+  const prefix = tag.startsWith(RELEASE_TAG_PREFIX)
+    ? RELEASE_TAG_PREFIX
+    : tag.startsWith(VERSION_TAG_PREFIX)
+      ? VERSION_TAG_PREFIX
+      : undefined;
+
+  if (prefix === undefined) return parseKovaVersion(tag);
+
+  return Object.freeze({ value: normalizeReleaseTag(tag), floating: false, kind: 'exact', tag });
+}
+
+function normalizeReleaseTag(value) {
+  if (typeof value !== 'string') {
+    throw new KovaError(KOVA_ERROR_CODES.INVALID_VERSION, 'Kova release tag must be a string.', {
+      details: { value },
+    });
+  }
+
+  const tag = value.trim();
+  const versionText = tag.startsWith(RELEASE_TAG_PREFIX)
+    ? tag.slice(RELEASE_TAG_PREFIX.length)
+    : tag.startsWith(VERSION_TAG_PREFIX)
+      ? tag.slice(VERSION_TAG_PREFIX.length)
+      : tag;
+  const version = parseKovaVersion(versionText);
+
+  if (version.kind !== 'exact') {
+    throw new KovaError(KOVA_ERROR_CODES.INVALID_VERSION, 'Kova release tag must contain an exact SemVer version.', {
+      details: { tag },
+    });
+  }
+
+  return version.value;
 }
 
 /** @param {string} value @param {string} name @returns {boolean} */
