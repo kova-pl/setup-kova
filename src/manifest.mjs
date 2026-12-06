@@ -267,14 +267,22 @@ export function resolveKovaReleaseManifest(input, target, checksums) {
     });
   }
 
+  const assetUrl = asset.url;
+
+  if (typeof assetUrl !== 'string') {
+    throw new KovaError(KOVA_ERROR_CODES.INVALID_ARGUMENT, 'Release asset URL must be a string.', {
+      details: { url: assetUrl },
+    });
+  }
+
   let url;
 
   try {
-    url = new URL(asset.url);
+    url = new URL(assetUrl);
   } catch (error) {
     throw new KovaError(KOVA_ERROR_CODES.INVALID_ARGUMENT, 'Release asset URL must be an absolute URL.', {
       cause: error,
-      details: { url: asset.url },
+      details: { url: assetUrl },
     });
   }
 

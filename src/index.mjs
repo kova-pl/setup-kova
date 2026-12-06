@@ -187,6 +187,12 @@ export async function runKovaAction({ env = process.env, dependencies = {} } = {
     throw new KovaError(KOVA_ERROR_CODES.INVALID_ARGUMENT, 'Kova Action resolveTarget dependency must be a function.');
   }
 
+  const setOutput = dependencies.setOutput;
+
+  if (setOutput !== undefined && typeof setOutput !== 'function') {
+    throw new KovaError(KOVA_ERROR_CODES.INVALID_ARGUMENT, 'Kova Action setOutput dependency must be a function.');
+  }
+
   const target = await resolveTarget();
 
   if (typeof dependencies.installToolchain !== 'function') {
@@ -207,16 +213,12 @@ export async function runKovaAction({ env = process.env, dependencies = {} } = {
 
   const normalized = await applyKovaActionResult(result, env, dependencies.appendFile ?? appendGitHubFile);
 
-  if (dependencies.setOutput !== undefined) {
-    if (typeof dependencies.setOutput !== 'function') {
-      throw new KovaError(KOVA_ERROR_CODES.INVALID_ARGUMENT, 'Kova Action setOutput dependency must be a function.');
-    }
-
-    await dependencies.setOutput(KOVA_ACTION_OUTPUTS.VERSION, normalized.version);
-    await dependencies.setOutput(KOVA_ACTION_OUTPUTS.TARGET, normalized.target);
-    await dependencies.setOutput(KOVA_ACTION_OUTPUTS.DIGEST, normalized.digest);
-    await dependencies.setOutput(KOVA_ACTION_OUTPUTS.KOVA_PATH, normalized.executablePath);
-    await dependencies.setOutput(KOVA_ACTION_OUTPUTS.CACHE_HIT, String(normalized.cacheHit));
+  if (setOutput !== undefined) {
+    await setOutput.call(dependencies, KOVA_ACTION_OUTPUTS.VERSION, normalized.version);
+    await setOutput.call(dependencies, KOVA_ACTION_OUTPUTS.TARGET, normalized.target);
+    await setOutput.call(dependencies, KOVA_ACTION_OUTPUTS.DIGEST, normalized.digest);
+    await setOutput.call(dependencies, KOVA_ACTION_OUTPUTS.KOVA_PATH, normalized.executablePath);
+    await setOutput.call(dependencies, KOVA_ACTION_OUTPUTS.CACHE_HIT, String(normalized.cacheHit));
   }
 
   return normalized;
