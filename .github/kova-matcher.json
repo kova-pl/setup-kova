@@ -1,0 +1,21 @@
+{
+  "problemMatcher": [
+    {
+      "owner": "kova",
+      "pattern": [
+        {
+          "regexp": "^(error|warning)(?:\\[([^\\]]*)\\])?:\\s+(.*?)\\r?$",
+          "severity": 1,
+          "code": 2,
+          "message": 3
+        },
+        {
+          "regexp": "^\\s*-->\\s+(.+?):(\\d+):(\\d+)\\r?$",
+          "file": 1,
+          "line": 2,
+          "column": 3
+        }
+      ]
+    }
+  ]
+}
