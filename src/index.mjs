@@ -668,6 +668,7 @@ function escapeRegExp(value) {
 
 function bindManifestToRelease(manifest, version) {
   const declared = [];
+  const boundManifest = { ...manifest };
 
   for (const name of ['version', 'tag_name', 'tag']) {
     if (manifest[name] === undefined) continue;
@@ -693,7 +694,11 @@ function bindManifestToRelease(manifest, version) {
     });
   }
 
-  return manifest;
+  for (const name of ['version', 'tag_name', 'tag']) {
+    if (manifest[name] !== undefined) boundManifest[name] = version;
+  }
+
+  return boundManifest;
 }
 
 function selectGitHubRelease(payload, selector, target) {
@@ -706,13 +711,23 @@ function selectGitHubRelease(payload, selector, target) {
     if (record === null || typeof record !== 'object' || Array.isArray(record) || record.draft === true) continue;
 
     let version;
+    let tag;
 
     try {
-      version = releaseVersionFromRecord(record);
+      tag = releaseTagFromRecord(record);
+      version = normalizeReleaseTag(tag);
     } catch {
       continue;
     }
 
+    const existing = recordsByVersion.get(version);
+
+    if (existing === undefined || (tag.startsWith(VERSION_TAG_PREFIX) && !existing.tag.startsWith(VERSION_TAG_PREFIX))) {
+      recordsByVersion.set(version, { record, tag });
+    }
+  }
+
+  for (const [version, { record }] of recordsByVersion) {
     // The resolver requires an asset to return the selected version. Only the
     // selected GitHub record supplies the real download URL and digest.
     const archive = `kova-v${version}-${target.id}.${target.archiveFormat}`;
@@ -727,21 +742,20 @@ function selectGitHubRelease(payload, selector, target) {
       },
       checksums: { [archive]: selectionDigest },
     });
-    recordsByVersion.set(version, record);
   }
 
   const { version } = resolveReleaseManifest(catalog, target.id, undefined, { selector: selector.value });
-  return { version, record: recordsByVersion.get(version) };
+  return { version, record: recordsByVersion.get(version).record };
 }
 
-function releaseVersionFromRecord(record) {
+function releaseTagFromRecord(record) {
   const raw = typeof record?.tag_name === 'string' ? record.tag_name : record?.name;
 
   if (typeof raw !== 'string') {
     throw new KovaError(KOVA_ERROR_CODES.INVALID_VERSION, 'Kova release index entry is missing a version tag.');
   }
 
-  return normalizeReleaseTag(raw);
+  return raw.trim();
 }
 
 function findReleaseAsset(record, name) {

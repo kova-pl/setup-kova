@@ -688,6 +688,64 @@ test('latest and nightly select the newest matching stable or prerelease release
   }
 });
 
+test('v and release/v aliases for one version are deduplicated with v precedence', async () => {
+  const workspace = await makeWorkspace();
+  const newer = '0.4.4';
+  const duplicate = '0.4.3';
+
+  const record = (tag, digest = DIGEST) => {
+    const version = tag.startsWith('v') ? tag.slice(1) : tag.replace(/^release\/v/, '');
+    return {
+      tag_name: tag,
+      assets: [{
+        name: archiveName(version),
+        digest: `sha256:${digest}`,
+        browser_download_url: `https://github.com/kova-pl/kova/releases/download/${tag}/${archiveName(version)}`,
+      }],
+    };
+  };
+  const installRelease = async ({ release }) => ({
+    ...release,
+    executablePath: path.join(workspace.cacheDir, release.version, 'kova'),
+  });
+
+  try {
+    const latest = await runWith(workspace, {
+      fetch: async () => ({
+        status: 200,
+        headers: {},
+        body: JSON.stringify([
+          record(`release/v${duplicate}`),
+          record(`v${duplicate}`),
+          record(`v${newer}`),
+        ]),
+      }),
+      installRelease,
+    }, { INPUT_VERSION: 'latest' });
+    let selected;
+    const wildcard = await runWith(workspace, {
+      fetch: async () => ({
+        status: 200,
+        headers: {},
+        body: JSON.stringify([
+          record(`release/v${duplicate}`, OTHER_DIGEST),
+          record(`v${duplicate}`, DIGEST),
+        ]),
+      }),
+      installRelease: async ({ release }) => {
+        selected = release;
+        return installRelease({ release });
+      },
+    }, { INPUT_VERSION: '0.4.x' });
+
+    assert.equal(latest.report.version, newer);
+    assert.equal(wildcard.report.version, duplicate);
+    assert.match(selected.url, /releases\/download\/v0\.4\.3\//);
+  } finally {
+    await cleanup(workspace.root);
+  }
+});
+
 test('nightly metadata classifies exact tags without a prerelease suffix', async () => {
   const workspace = await makeWorkspace();
   const nightlyVersion = '0.5.0';
@@ -1037,6 +1095,67 @@ test('a manifest version must match the selected GitHub release tag', async () =
     }, { INPUT_VERSION: 'latest' }), (error) => error.code === KOVA_ERROR_CODES.INVALID_VERSION);
 
     assert.equal(installed, false);
+  } finally {
+    await cleanup(workspace.root);
+  }
+});
+
+test('manifest release/v identities resolve after direct, first-tag and fallback lookups', async () => {
+  const workspace = await makeWorkspace();
+  const identities = ['version', 'tag_name', 'tag'];
+  const lookups = [
+    { input: VERSION, selected: `v${VERSION}`, expected: [`v${VERSION}`] },
+    { input: VERSION, selected: `release/v${VERSION}`, expected: [`v${VERSION}`, `release/v${VERSION}`] },
+    { input: `release/v${VERSION}`, selected: `release/v${VERSION}`, expected: [`release/v${VERSION}`] },
+  ];
+
+  try {
+    for (const identity of identities) {
+      for (const lookup of lookups) {
+        const calls = [];
+        const selectedUrl = releaseTagApiUrl(lookup.selected);
+        const firstUrl = releaseTagApiUrl(`v${VERSION}`);
+        const manifestUrl = `https://github.com/kova-pl/kova/releases/download/${lookup.selected}/manifest.json`;
+        const manifest = { ...releaseManifest() };
+
+        for (const name of identities) delete manifest[name];
+        manifest[identity] = lookup.selected;
+
+        const { report } = await runWith(workspace, {
+          fetch: async (url) => {
+            calls.push(url);
+
+            if (url === selectedUrl) {
+              return {
+                status: 200,
+                headers: {},
+                body: JSON.stringify({
+                  tag_name: lookup.selected,
+                  assets: [{ name: 'manifest.json', browser_download_url: manifestUrl }],
+                }),
+              };
+            }
+
+            if (url === firstUrl && lookup.expected.length > 1) {
+              return { status: 404, headers: {}, url, body: 'not found' };
+            }
+
+            assert.equal(url, manifestUrl);
+            return { status: 200, headers: {}, body: JSON.stringify(manifest) };
+          },
+          installRelease: async ({ release }) => ({
+            ...release,
+            executablePath: path.join(workspace.cacheDir, release.version, 'kova'),
+          }),
+        }, { INPUT_VERSION: lookup.input });
+
+        assert.deepEqual(calls, [
+          ...lookup.expected.map(releaseTagApiUrl),
+          manifestUrl,
+        ]);
+        assert.equal(report.version, VERSION);
+      }
+    }
   } finally {
     await cleanup(workspace.root);
   }
