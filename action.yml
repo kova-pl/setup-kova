@@ -16,15 +16,15 @@ inputs:
     required: false
 outputs:
   version:
-    description: Exact Kova version selected for the run. Reserved for the installation implementation.
+    description: Exact Kova version selected and installed for the run.
   target:
-    description: Canonical Kova release target selected for the runner. Reserved for the installation implementation.
+    description: Canonical Kova release target selected for the runner.
   digest:
-    description: Lowercase SHA-256 digest of the installed Kova archive. Reserved for the installation implementation.
+    description: Lowercase SHA-256 digest of the verified Kova archive.
   kova-path:
-    description: Absolute path to the installed Kova executable. Reserved for the installation implementation.
+    description: Absolute path to the installed Kova executable.
   cache-hit:
-    description: Whether the Kova toolchain was restored from cache. Reserved for the installation implementation.
+    description: Whether a verified Kova toolchain installation was restored from cache.
 runs:
   using: node20
   main: src/index.mjs

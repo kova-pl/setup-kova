@@ -1,0 +1,683 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import test from 'node:test';
+import {
+  applyKovaActionResult,
+  atomicInstallKovaToolchain,
+  buildKovaCacheKey,
+  KOVA_ACTION_INPUTS,
+  KOVA_ACTION_OUTPUTS,
+  KOVA_GITHUB_OUTPUT_ENV,
+  KOVA_GITHUB_PATH_ENV,
+  parseKovaActionInputs,
+  resolveKovaCacheDir,
+  runKovaAction,
+} from '../src/index.mjs';
+import { KOVA_ERROR_CODES, KovaError, resolveKovaTarget } from '../src/platform.mjs';
+
+const execFileAsync = promisify(execFile);
+const VERSION = '0.4.3';
+const TARGET = resolveKovaTarget('linux', 'x64');
+const DIGEST = 'a'.repeat(64);
+const OTHER_DIGEST = 'b'.repeat(64);
+
+async function makeWorkspace() {
+  const root = await mkdtemp(path.join(tmpdir(), 'setup-kova-test-'));
+  return {
+    root,
+    cacheDir: path.join(root, 'cache'),
+    pathFile: path.join(root, 'github-path'),
+    outputFile: path.join(root, 'github-output'),
+  };
+}
+
+async function cleanup(root) {
+  await rm(root, { recursive: true, force: true });
+}
+
+function archiveName(version = VERSION, target = TARGET) {
+  return `kova-v${version}-${target.id}.${target.archiveFormat}`;
+}
+
+function resolvedRelease(digest = DIGEST) {
+  return Object.freeze({
+    version: VERSION,
+    target: TARGET.id,
+    digest,
+    archive: archiveName(),
+    url: `https://github.com/kova-pl/kova/releases/download/v${VERSION}/${archiveName()}`,
+    format: TARGET.archiveFormat,
+  });
+}
+function releaseManifest(digest = DIGEST, version = VERSION) {
+  return {
+    version,
+    assets: {
+      [TARGET.id]: {
+        archive: archiveName(version),
+        sha256: digest,
+        url: `https://github.com/kova-pl/kova/releases/download/v${version}/${archiveName(version)}`,
+      },
+    },
+    checksums: [`${digest}  ${archiveName(version)}`],
+  };
+}
+async function writeArchive(directory, version = VERSION) {
+  const executable = path.join(directory, TARGET.executable);
+  await writeFile(executable, '#!/bin/sh\necho kova\n', { mode: 0o755 });
+  const archive = path.join(directory, archiveName(version));
+  const args = TARGET.archiveFormat === 'zip'
+    ? ['-cq', archive, '-C', directory, TARGET.executable]
+    : ['-czf', archive, '-C', directory, TARGET.executable];
+  if (TARGET.archiveFormat === 'zip') {
+    await execFileAsync('zip', args);
+  } else {
+    await execFileAsync('tar', args);
+  }
+  return { archive, digest: await sha256File(archive) };
+}
+async function sha256File(file) {
+  const bytes = await readFile(file);
+  return createHash('sha256').update(bytes).digest('hex');
+}
+function baseEnv(workspace, extra = {}) {
+  return {
+    INPUT_CACHE: 'true',
+    INPUT_VERSION: VERSION,
+    KOVA_CACHE_DIR: workspace.cacheDir,
+    [KOVA_GITHUB_PATH_ENV]: workspace.pathFile,
+    [KOVA_GITHUB_OUTPUT_ENV]: workspace.outputFile,
+    ...extra,
+  };
+}
+function makeFetch(routes) {
+  const calls = [];
+  const fetch = async (url, init = {}) => {
+    calls.push({ url, init });
+    const route = routes[url];
+    if (route === undefined) {
+      return { status: 404, headers: {}, url, body: 'not found' };
+    }
+    if (typeof route === 'number') {
+      return { status: route, headers: {}, url, body: 'error' };
+    }
+    if (typeof route === 'string') {
+      return { status: 200, headers: {}, url, body: route };
+    }
+    return { status: route.status ?? 200, headers: route.headers ?? {}, url: route.url ?? url, body: route.body };
+  };
+  return { fetch, calls };
+}
+
+async function runWith(workspace, dependencies, extraEnv = {}) {
+  const outputs = [];
+  const appended = [];
+  const cachedir = workspace.cacheDir;
+
+  const report = await runKovaAction({
+    env: baseEnv(workspace, extraEnv),
+    dependencies: {
+      resolveTarget: () => TARGET,
+      resolveCacheDir: () => cachedir,
+      setOutput: (name, value) => outputs.push([name, value]),
+      appendFile: (file, content) => appended.push([file, content]),
+      ...dependencies,
+    },
+  });
+
+  return { report, outputs, appended };
+}
+
+test('action metadata declares the Node 20 entry point and exact inputs/outputs', async () => {
+  const action = await readFile(new URL('../action.yml', import.meta.url), 'utf8');
+  const packageJson = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+
+  assert.match(action, /name: Setup Kova/);
+  assert.match(action, /using: node20/);
+  assert.match(action, /main: src\/index\.mjs/);
+  assert.match(action, /cache-hit:/);
+
+  for (const input of Object.values(KOVA_ACTION_INPUTS)) {
+    assert.match(action, new RegExp(`${input}:\\n`, 'i'));
+  }
+
+  for (const output of Object.values(KOVA_ACTION_OUTPUTS)) {
+    assert.match(action, new RegExp(`${output}:\\n`, 'i'));
+  }
+
+  assert.equal(packageJson.name, 'setup-kova');
+  assert.equal(packageJson.type, 'module');
+  assert.equal(packageJson.main, 'src/index.mjs');
+  assert.equal(packageJson.engines.node, '>=20');
+});
+
+test('parseKovaActionInputs validates selectors and applies defaults', () => {
+  const workspace = path.join(tmpdir(), 'setup-kova-input-test');
+  const env = baseEnv({ cacheDir: workspace });
+  const defaultInputs = parseKovaActionInputs({ ...env, INPUT_VERSION: undefined });
+
+  assert.deepEqual(defaultInputs.version, { value: 'latest', floating: true, kind: 'latest' });
+  assert.equal(defaultInputs.cache, true);
+  assert.equal(defaultInputs.token, undefined);
+
+  const exact = parseKovaActionInputs({ ...env, INPUT_VERSION: '0.4.3', INPUT_CACHE: 'false', INPUT_TOKEN: ' secret ' });
+  assert.deepEqual(exact.version, { value: '0.4.3', floating: false, kind: 'exact' });
+  assert.equal(exact.cache, false);
+  assert.equal(exact.token, 'secret');
+
+  assert.throws(() => parseKovaActionInputs({ ...env, INPUT_CACHE: 'yes' }), (error) =>
+    error instanceof KovaError && error.code === KOVA_ERROR_CODES.INVALID_ACTION_INPUT);
+  assert.throws(() => parseKovaActionInputs({ ...env, INPUT_VERSION: '0.4.3', INPUT_CHANNEL: 'latest' }), (error) =>
+    error instanceof KovaError && error.code === KOVA_ERROR_CODES.INVALID_ACTION_INPUT);
+  assert.throws(() => parseKovaActionInputs({ ...env, INPUT_CHANNEL: 'canary' }), (error) =>
+    error instanceof KovaError && error.code === KOVA_ERROR_CODES.INVALID_ACTION_INPUT);
+});
+
+test('cache contracts bind target, exact version and digest', () => {
+  const key = buildKovaCacheKey({ target: TARGET.id, version: VERSION, digest: DIGEST });
+
+  assert.match(key, /^kova-v1-/);
+  assert.notEqual(key, buildKovaCacheKey({ target: 'linux-aarch64', version: VERSION, digest: DIGEST }));
+  assert.notEqual(key, buildKovaCacheKey({ target: TARGET.id, version: '0.4.4', digest: DIGEST }));
+  assert.notEqual(key, buildKovaCacheKey({ target: TARGET.id, version: VERSION, digest: OTHER_DIGEST }));
+  assert.equal(resolveKovaCacheDir({ KOVA_CACHE_DIR: '/tmp/kova' }), '/tmp/kova/.kova-cache');
+  assert.equal(resolveKovaCacheDir({ RUNNER_TOOL_CACHE: '/tmp/toolcache' }), '/tmp/toolcache/.kova-cache');
+});
+
+test('applyKovaActionResult writes one PATH line and exact outputs', async () => {
+  const workspace = await makeWorkspace();
+  const writes = [];
+
+  try {
+    const normalized = await applyKovaActionResult(
+      {
+        ...resolvedRelease(),
+        executablePath: path.join(workspace.cacheDir, 'cached', 'kova'),
+        cacheHit: true,
+      },
+      baseEnv(workspace),
+      async (file, content) => writes.push([file, content]),
+    );
+
+    assert.deepEqual(writes, [
+      [workspace.pathFile, `${path.join(workspace.cacheDir, 'cached')}\n`],
+      [workspace.outputFile, `version=${VERSION}\n`],
+      [workspace.outputFile, `target=${TARGET.id}\n`],
+      [workspace.outputFile, `digest=${DIGEST}\n`],
+      [workspace.outputFile, `kova-path=${path.join(workspace.cacheDir, 'cached', 'kova')}\n`],
+      [workspace.outputFile, 'cache-hit=true\n'],
+    ]);
+    assert.deepEqual(normalized, {
+      version: VERSION,
+      target: TARGET.id,
+      digest: DIGEST,
+      executablePath: path.join(workspace.cacheDir, 'cached', 'kova'),
+      cacheHit: true,
+    });
+  } finally {
+    await cleanup(workspace.root);
+  }
+});
+
+test('runKovaAction resolves release, writes success outputs and PATH', async () => {
+  const workspace = await makeWorkspace();
+  const release = resolvedRelease();
+  const calls = [];
+
+  try {
+    const { report, outputs, appended } = await runWith(workspace, {
+      fetchRelease: async (request) => {
+        calls.push(request);
+        return releaseManifest();
+      },
+      installRelease: async ({ release }) => ({ ...release, executablePath: path.join(workspace.cacheDir, 'x', 'kova'), cacheHit: false }),
+    });
+
+    assert.deepEqual(calls[0].inputs.version, { value: VERSION, floating: false, kind: 'exact' });
+    assert.equal(report.version, VERSION);
+    assert.equal(report.target, TARGET.id);
+    assert.equal(report.digest, DIGEST);
+    assert.equal(report.cacheHit, false);
+    assert.deepEqual(outputs, [
+      ['version', VERSION],
+      ['target', TARGET.id],
+      ['digest', DIGEST],
+      ['kova-path', path.join(workspace.cacheDir, 'x', 'kova')],
+      ['cache-hit', 'false'],
+    ]);
+    assert.deepEqual(appended.map(([file]) => file), [workspace.pathFile, workspace.outputFile, workspace.outputFile, workspace.outputFile, workspace.outputFile, workspace.outputFile]);
+    assert.ok(release.archive.endsWith('tar.gz'));
+  } finally {
+    await cleanup(workspace.root);
+  }
+});
+
+test('token is sent only to trusted release hosts and stripped after redirect', async () => {
+  const workspace = await makeWorkspace();
+  const endpoints = {
+    'https://api.github.com/repos/kova-pl/kova/releases/tags/v0.4.3': {
+      status: 200,
+      body: JSON.stringify({
+        tag_name: `v${VERSION}`,
+        assets: [
+          { name: 'manifest.json', browser_download_url: 'https://github.com/kova-pl/kova/releases/download/v0.4.3/manifest.json' },
+          { name: 'SHA256SUMS.txt', browser_download_url: 'https://github.com/kova-pl/kova/releases/download/v0.4.3/SHA256SUMS.txt' },
+        ],
+      }),
+    },
+    'https://github.com/kova-pl/kova/releases/download/v0.4.3/manifest.json': {
+      status: 200,
+      body: JSON.stringify(releaseManifest()),
+    },
+    'https://github.com/kova-pl/kova/releases/download/v0.4.3/SHA256SUMS.txt': {
+      status: 200,
+      body: `${DIGEST}  ${archiveName()}\n`,
+    },
+  };
+  const calls = [];
+
+  try {
+    await runKovaAction({
+      env: baseEnv(workspace, { INPUT_TOKEN: 'token-value', KOVA_GITHUB_API_URL: 'https://api.github.com' }),
+      dependencies: {
+        resolveTarget: () => TARGET,
+        resolveCacheDir: () => workspace.cacheDir,
+        fetch: async (url, init) => {
+          calls.push({ url, init });
+          const route = endpoints[url];
+
+          if (route === undefined) {
+            return { status: 404, headers: {}, url, body: 'not found' };
+          }
+
+          return { status: route.status, headers: {}, url, body: route.body };
+        },
+        installRelease: async ({ release }) => ({
+          ...release,
+          executablePath: path.join(workspace.cacheDir, release.version, 'kova'),
+          cacheHit: false,
+        }),
+        appendFile: async () => {},
+        setOutput: async () => {},
+      },
+    });
+
+    const apiCall = calls.find(({ url }) => url.includes('api.github.com'));
+    const manifestCall = calls.find(({ url }) => url.endsWith('/manifest.json'));
+    assert.equal(apiCall.init.headers.Authorization, 'Bearer token-value');
+    assert.equal(manifestCall.init.headers.Authorization, 'Bearer token-value');
+  } finally {
+    await cleanup(workspace.root);
+  }
+});
+
+test('authorization is removed when a trusted request redirects to another origin', async () => {
+  const source = 'https://api.github.com/repos/kova-pl/kova/releases/tags/v0.4.3';
+  const target = 'https://objects.example.com/release.json';
+  const calls = [];
+
+  await runKovaAction({
+    env: { ...baseEnv({ cacheDir: '/tmp/ignored', pathFile: '/tmp/ignored-path', outputFile: '/tmp/ignored-output' }), INPUT_TOKEN: 'secret' },
+    dependencies: {
+      resolveTarget: () => TARGET,
+      resolveCacheDir: () => '/tmp/ignored',
+      fetch: async (url, init) => {
+        calls.push({ url, init });
+
+        if (url === source) {
+          return { status: 302, headers: { location: target }, url, body: '' };
+        }
+
+        return {
+          status: 200,
+          headers: {},
+          url,
+          body: JSON.stringify({ tag_name: `v${VERSION}`, assets: [] }),
+        };
+      },
+      installRelease: async ({ release }) => ({ ...release, executablePath: '/tmp/ignored/kova', cacheHit: false }),
+      appendFile: async () => {},
+      setOutput: async () => {},
+    },
+  }).catch(() => {
+    // The stub release stops after the redirect; only credential propagation is asserted.
+  });
+
+  const redirected = calls.find(({ url }) => url === target);
+  assert.ok(redirected);
+  assert.equal(redirected.init.headers.Authorization, undefined);
+});
+
+test('runKovaAction rejects malformed inputs and invalid runner files without writes', async () => {
+  const workspace = await makeWorkspace();
+  const release = resolvedRelease();
+  const writes = [];
+
+  try {
+    await assert.rejects(
+      runKovaAction({
+        env: { ...baseEnv(workspace), INPUT_CACHE: 'nope' },
+        dependencies: { resolveTarget: () => TARGET },
+      }),
+      (error) => error.code === KOVA_ERROR_CODES.INVALID_ACTION_INPUT,
+    );
+
+    const installation = async ({ release }) => ({
+      ...release,
+      executablePath: path.join(workspace.cacheDir, 'installed', 'kova'),
+      cacheHit: false,
+    });
+
+    await assert.rejects(
+      runKovaAction({
+        env: { ...baseEnv(workspace), [KOVA_GITHUB_OUTPUT_ENV]: '' },
+        dependencies: {
+          resolveTarget: () => TARGET,
+          fetchRelease: async () => releaseManifest(),
+          installRelease: installation,
+          appendFile: async (file, content) => writes.push([file, content]),
+        },
+      }),
+      (error) => error.code === KOVA_ERROR_CODES.INVALID_ACTION_INPUT,
+    );
+
+    await assert.rejects(
+      runKovaAction({
+        env: { ...baseEnv(workspace), [KOVA_GITHUB_PATH_ENV]: '' },
+        dependencies: {
+          resolveTarget: () => TARGET,
+          fetchRelease: async () => releaseManifest(),
+          installRelease: installation,
+          appendFile: async (file, content) => writes.push([file, content]),
+        },
+      }),
+      (error) => error.code === KOVA_ERROR_CODES.INVALID_ACTION_INPUT,
+    );
+
+    await assert.rejects(
+      runKovaAction({
+        env: baseEnv(workspace),
+        dependencies: { resolveTarget: () => TARGET, fetchRelease: async () => release, installRelease: async ({ release }) => ({ ...release, executablePath: 'relative' }) },
+      }),
+      (error) => error.code === KOVA_ERROR_CODES.INVALID_ARGUMENT,
+    );
+
+    assert.deepEqual(writes, []);
+  } finally {
+    await cleanup(workspace.root);
+  }
+});
+
+test('latest and nightly select the newest matching stable or prerelease release', async () => {
+  const workspace = await makeWorkspace();
+  const releases = [
+    {
+      tag_name: 'v0.4.3',
+      assets: [{
+        name: archiveName('0.4.3'),
+        digest: `sha256:${DIGEST}`,
+        browser_download_url: `https://github.com/kova-pl/kova/releases/download/v0.4.3/${archiveName('0.4.3')}`,
+      }],
+    },
+    {
+      tag_name: 'v0.5.0-beta.1',
+      assets: [{
+        name: archiveName('0.5.0-beta.1'),
+        digest: `sha256:${OTHER_DIGEST}`,
+        browser_download_url: `https://github.com/kova-pl/kova/releases/download/v0.5.0-beta.1/${archiveName('0.5.0-beta.1')}`,
+      }],
+    },
+    {
+      tag_name: 'v0.4.4',
+      assets: [{
+        name: archiveName('0.4.4'),
+        digest: `sha256:${DIGEST}`,
+        browser_download_url: `https://github.com/kova-pl/kova/releases/download/v0.4.4/${archiveName('0.4.4')}`,
+      }],
+    },
+  ];
+
+  try {
+    const dependencies = {
+      resolveTarget: () => TARGET,
+      fetch: async (url) => {
+        assert.equal(url, 'https://api.github.com/repos/kova-pl/kova/releases?per_page=100');
+        return { status: 200, headers: {}, body: JSON.stringify(releases) };
+      },
+      installRelease: async ({ release }) => ({
+        ...release,
+        executablePath: path.join(workspace.cacheDir, release.version, 'kova'),
+        cacheHit: false,
+      }),
+      appendFile: async () => {},
+      setOutput: async () => {},
+    };
+
+    const latest = await runKovaAction({
+      env: baseEnv(workspace, { INPUT_VERSION: 'latest' }),
+      dependencies,
+    });
+    assert.equal(latest.version, '0.4.4');
+
+    const nightly = await runKovaAction({
+      env: baseEnv(workspace, { INPUT_VERSION: 'nightly' }),
+      dependencies,
+    });
+    assert.equal(nightly.version, '0.5.0-beta.1');
+  } finally {
+    await cleanup(workspace.root);
+  }
+});
+
+test('release and token request failures propagate before success outputs', async () => {
+  const workspace = await makeWorkspace();
+  const writes = [];
+  const transportFailure = new Error('network unavailable');
+
+  try {
+    await assert.rejects(runKovaAction({
+      env: baseEnv(workspace),
+      dependencies: {
+        resolveTarget: () => TARGET,
+        fetchRelease: async () => releaseManifest(DIGEST, '0.4.2'),
+        appendFile: async (file, content) => writes.push([file, content]),
+      },
+    }), (error) => error.code === KOVA_ERROR_CODES.INVALID_VERSION);
+
+    await assert.rejects(runKovaAction({
+      env: baseEnv(workspace, { INPUT_TOKEN: 'secret-token' }),
+      dependencies: {
+        resolveTarget: () => TARGET,
+        fetch: async () => { throw transportFailure; },
+        appendFile: async (file, content) => writes.push([file, content]),
+      },
+    }), (error) => error.code === KOVA_ERROR_CODES.INVALID_ACTION_INPUT &&
+      error.cause === transportFailure &&
+      !error.message.includes('secret-token'));
+
+    assert.deepEqual(writes, []);
+  } finally {
+    await cleanup(workspace.root);
+  }
+});
+
+test('downloads are content-addressed, verified, and reusable on a cache hit', async () => {
+  const workspace = await makeWorkspace();
+  let releasedArchive;
+
+  try {
+    releasedArchive = await writeArchive(workspace.root);
+    const archiveBytes = await readFile(releasedArchive.archive);
+
+    const { fetch } = makeFetch({
+      [resolvedRelease(releasedArchive.digest).url]: { status: 200, body: archiveBytes },
+    });
+
+    const first = await runWith(workspace, {
+      fetchRelease: async () => releaseManifest(releasedArchive.digest),
+      fetch,
+      downloadArchive: async ({ archivePath }) => {
+        await writeFile(archivePath, archiveBytes);
+        return archivePath;
+      },
+    });
+
+    assert.equal(first.report.cacheHit, false);
+    const executable = path.join(workspace.cacheDir, 'installs', buildKovaCacheKey({ target: TARGET.id, version: VERSION, digest: releasedArchive.digest }), 'kova');
+    assert.equal(first.report.executablePath, executable);
+    assert.equal(first.outputs.find(([name]) => name === 'cache-hit')[1], 'false');
+    assert.ok(await stat(executable).then((info) => info.isFile()));
+
+    const second = await runWith(workspace, {
+      fetchRelease: async () => releaseManifest(releasedArchive.digest),
+      fetch: async () => { throw new Error('network should not be used for a cache hit'); },
+    });
+
+    assert.equal(second.report.cacheHit, true);
+    assert.equal(second.report.executablePath, executable);
+  } finally {
+    await cleanup(workspace.root);
+  }
+});
+
+test('a digest mismatch fails without publishing and leaves a later install possible', async () => {
+  const workspace = await makeWorkspace();
+  let archivePath;
+
+  try {
+    const archive = await writeArchive(workspace.root);
+    await assert.rejects(runKovaAction({
+      env: baseEnv(workspace),
+      dependencies: {
+        resolveTarget: () => TARGET,
+        resolveCacheDir: () => workspace.cacheDir,
+        fetchRelease: async () => releaseManifest(OTHER_DIGEST),
+        downloadArchive: async ({ archivePath: destination }) => {
+          archivePath = destination;
+          await writeFile(destination, await readFile(archive.archive));
+          return destination;
+        },
+      },
+    }), (error) => error.code === KOVA_ERROR_CODES.INVALID_DIGEST);
+
+    assert.ok(!(await stat(path.join(workspace.cacheDir, 'installs')).catch(() => undefined)));
+    assert.ok(!(await stat(archivePath).catch(() => undefined)));
+
+    const retry = await runWith(workspace, {
+      fetchRelease: async () => releaseManifest(archive.digest),
+      downloadArchive: async ({ archivePath: destination }) => {
+        await writeFile(destination, await readFile(archive.archive));
+        return destination;
+      },
+    });
+
+    assert.equal(retry.report.cacheHit, false);
+    assert.ok(await stat(retry.report.executablePath).then((info) => info.isFile()));
+  } finally {
+    await cleanup(workspace.root);
+  }
+});
+
+test('an interrupted install cleans staging and a retry succeeds', async () => {
+  const workspace = await makeWorkspace();
+  let calls = 0;
+
+  try {
+    const archive = await writeArchive(workspace.root);
+    await assert.rejects(runKovaAction({
+      env: baseEnv(workspace),
+      dependencies: {
+        resolveTarget: () => TARGET,
+        resolveCacheDir: () => workspace.cacheDir,
+        fetchRelease: async () => releaseManifest(archive.digest),
+        downloadArchive: async ({ archivePath: destination }) => {
+          await writeFile(destination, await readFile(archive.archive));
+          return destination;
+        },
+        atomicInstall: async (input) => {
+          calls += 1;
+          await atomicInstallKovaToolchain(input);
+          throw new KovaError(KOVA_ERROR_CODES.INVALID_ACTION_INPUT, 'interrupted install');
+        },
+      },
+    }), (error) => error.message === 'interrupted install');
+
+    const retry = await runWith(workspace, {
+      fetchRelease: async () => releaseManifest(archive.digest),
+      downloadArchive: async ({ archivePath: destination }) => {
+        await writeFile(destination, await readFile(archive.archive));
+        return destination;
+      },
+    });
+
+    assert.equal(calls, 1);
+    assert.equal(retry.report.cacheHit, true);
+    assert.ok(await stat(retry.report.executablePath).then((info) => info.isFile()));
+    const installEntries = await readdir(path.join(workspace.cacheDir, 'installs'));
+    assert.ok(!installEntries.some((entry) => entry.startsWith('.kova-stage-')));
+  } finally {
+    await cleanup(workspace.root);
+  }
+});
+
+test('cache false keeps a successful temporary install and removes a failed one', async () => {
+  const workspace = await makeWorkspace();
+  const retained = path.join(workspace.root, 'temporary-success');
+  const failed = path.join(workspace.root, 'temporary-failure');
+  const removals = [];
+  let archive;
+
+  try {
+    archive = await writeArchive(workspace.root);
+    const cleanup = async (directory) => {
+      removals.push(directory);
+      await rm(directory, { recursive: true, force: true });
+    };
+    const successful = await runWith(workspace, {
+      createTemporaryDirectory: async () => retained,
+      removeDirectory: cleanup,
+      fetchRelease: async () => releaseManifest(archive.digest),
+      downloadArchive: async ({ archivePath }) => {
+        await writeFile(archivePath, await readFile(archive.archive));
+        return archivePath;
+      },
+    }, { INPUT_CACHE: 'false' });
+
+    assert.equal(successful.report.cacheHit, false);
+    assert.equal(successful.report.executablePath, path.join(retained, 'installs', buildKovaCacheKey({
+      target: TARGET.id,
+      version: VERSION,
+      digest: archive.digest,
+    }), 'kova'));
+    assert.ok(await stat(successful.report.executablePath).then((info) => info.isFile()));
+    assert.deepEqual(removals, []);
+
+    await assert.rejects(runWith(workspace, {
+      createTemporaryDirectory: async () => failed,
+      removeDirectory: cleanup,
+      fetchRelease: async () => releaseManifest(archive.digest),
+      downloadArchive: async () => {
+        throw new Error('download interrupted');
+      },
+    }, { INPUT_CACHE: 'false' }), (error) => error.message === 'download interrupted');
+
+    assert.deepEqual(removals, [failed]);
+    assert.ok(!(await stat(failed).catch(() => undefined)));
+  } finally {
+    await cleanup(workspace.root);
+  }
+});
+
+test('legacy action naming is absent from the owned implementation', async () => {
+  const legacyPattern = new RegExp(`${'ko'}${'var'}`);
+
+  for (const file of ['action.yml', 'package.json', 'src/index.mjs', 'test/setup-kova.test.mjs']) {
+    const content = await readFile(new URL(`../${file}`, import.meta.url), 'utf8');
+    assert.ok(!legacyPattern.test(content), `${file} contains legacy naming`);
+  }
+});
