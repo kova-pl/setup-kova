@@ -210,8 +210,8 @@ test('cache contracts bind target, exact version and digest', () => {
   assert.notEqual(key, buildKovaCacheKey({ target: 'linux-aarch64', version: VERSION, digest: DIGEST }));
   assert.notEqual(key, buildKovaCacheKey({ target: TARGET.id, version: '0.4.4', digest: DIGEST }));
   assert.notEqual(key, buildKovaCacheKey({ target: TARGET.id, version: VERSION, digest: OTHER_DIGEST }));
-  assert.equal(resolveKovaCacheDir({ KOVA_CACHE_DIR: '/tmp/kova' }), '/tmp/kova/.kova-cache');
-  assert.equal(resolveKovaCacheDir({ RUNNER_TOOL_CACHE: '/tmp/toolcache' }), '/tmp/toolcache/.kova-cache');
+  assert.equal(resolveKovaCacheDir({ KOVA_CACHE_DIR: '/tmp/kova' }), path.join('/tmp/kova', '.kova-cache'));
+  assert.equal(resolveKovaCacheDir({ RUNNER_TOOL_CACHE: '/tmp/toolcache' }), path.join('/tmp/toolcache', '.kova-cache'));
 });
 
 test('applyKovaActionResult writes one PATH line and exact outputs', async () => {
