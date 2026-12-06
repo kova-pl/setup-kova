@@ -509,6 +509,20 @@ function applyKovaRequestDocument(request, document) {
     setKovaRequestManifest(request, parseKovaDocument(nestedManifest, 'Release manifest'));
   }
 
+  const hasRequestOverrides = ['actualDigest', 'actual_digest', 'computedDigest', 'computed_digest', 'actual',
+    'baseUrl', 'base_url', 'downloadBaseUrl', 'download_base_url', 'checksums', 'sha256sums', 'sha256Sums',
+    'SHA256SUMS', 'SHA256SUMS.txt', 'target'].some((name) => Object.hasOwn(document, name));
+
+  if (hasRequestOverrides && nestedManifest === undefined && !Object.hasOwn(document, 'release') &&
+    !['selector', 'requestedVersion', 'versionSelector', 'version', 'channel'].some((name) => Object.hasOwn(document, name)) &&
+    !isKovaCatalogShaped(document)) {
+    setKovaRequestTarget(request, document.target);
+    setKovaRequestBaseUrl(request, firstKovaProperty(document, ['baseUrl', 'base_url', 'downloadBaseUrl', 'download_base_url']));
+    appendKovaChecksumSource(request, firstKovaProperty(document, ['checksums', 'sha256sums', 'sha256Sums', 'SHA256SUMS', 'SHA256SUMS.txt']));
+    setKovaRequestActualDigest(request, firstKovaProperty(document, ['actualDigest', 'actual_digest', 'computedDigest', 'computed_digest', 'actual']));
+    return;
+  }
+
   if (hasRelease) {
     if (isKovaObject(release) || (typeof release === 'string' && /^[\[{]/.test(release.trim()))) {
       setKovaRequestManifest(request, parseKovaDocument(release, 'Release manifest'));
@@ -744,6 +758,34 @@ function resolveKovaReleaseIdentity(request) {
     });
   }
 
+  if (record?.assets.length > 0 && request.target !== undefined) {
+    const platform = KOVA_PLATFORMS[request.target];
+
+    if (platform !== undefined) {
+      const manifestAsset = selectKovaReleaseAsset(manifest, version, request.target, platform, request.baseUrl, record.baseUrl);
+      const independentAssets = record.assets.filter((asset) => asset.target === request.target);
+
+      for (const independentAsset of independentAssets) {
+        const manifestArchive = manifestAsset.archive;
+        const independentArchive = readKovaAssetArchive(independentAsset);
+        const manifestDigest = readKovaAssetDigest(manifestAsset.asset);
+        const independentDigest = readKovaAssetDigest(independentAsset);
+
+        if (independentArchive !== undefined && independentArchive !== manifestArchive) {
+          throw new KovaError(KOVA_ERROR_CODES.INVALID_ARGUMENT, 'Release index asset archive conflicts with its release manifest.', {
+            details: { version, target: request.target, manifestArchive, independentArchive },
+          });
+        }
+
+        if (independentDigest !== undefined && manifestDigest !== undefined && independentDigest !== manifestDigest) {
+          throw new KovaError(KOVA_ERROR_CODES.INVALID_DIGEST, 'Release index asset digest conflicts with its release manifest.', {
+            details: { version, target: request.target, manifestDigest, independentDigest },
+          });
+        }
+      }
+    }
+  }
+
   return {
     version,
     manifest,
@@ -854,52 +896,54 @@ function pinKovaReleaseVersion(catalog, selector, records) {
 
   if (pointer.present) {
     if (pointer.value === null || pointer.value === undefined || pointer.value === '') {
-      throw new KovaError(KOVA_ERROR_CODES.INVALID_VERSION, `Release index is missing its ${selector.kind} release.`, {
-        details: { channel: selector.kind },
-      });
-    }
-
-    const version = pointer.version;
-    const versions = pointer.document?.versions;
-    const matchesPointer = selector.kind !== 'wildcard' || kovaVersionMatchesSelector(version, selector);
-
-    if (matchesPointer) {
-      if (selector.kind === 'latest' && hasKovaPrerelease(version)) {
-        throw new KovaError(KOVA_ERROR_CODES.INVALID_VERSION, 'Release index latest pointer names a prerelease.', {
-          details: { channel: selector.kind, version },
-        });
-      }
-
-      if (versions !== undefined && (!Array.isArray(versions) || versions.length === 0)) {
-        throw new KovaError(KOVA_ERROR_CODES.INVALID_VERSION, 'Release index has an invalid version list.', {
+      if (selector.kind !== 'wildcard') {
+        throw new KovaError(KOVA_ERROR_CODES.INVALID_VERSION, `Release index is missing its ${selector.kind} release.`, {
           details: { channel: selector.kind },
         });
       }
+    } else {
+      const version = pointer.version;
+      const versions = pointer.document?.versions;
+      const matchesPointer = selector.kind !== 'wildcard' || kovaVersionMatchesSelector(version, selector);
 
-      if (Array.isArray(versions)) {
-        const listed = versions.map((entry) => readKovaCatalogEntryVersion(entry, 'Release index contains an invalid version.'));
-
-        if (!listed.includes(version)) {
-          throw new KovaError(KOVA_ERROR_CODES.INVALID_VERSION, 'Release index pointer conflicts with its version list.', {
-            details: { pointer: version, versions: listed },
+      if (matchesPointer) {
+        if (selector.kind === 'latest' && (hasKovaPrerelease(version) || isKovaNightlyChannel(records.get(version)?.channel))) {
+          throw new KovaError(KOVA_ERROR_CODES.INVALID_VERSION, 'Release index latest pointer names a prerelease or nightly release.', {
+            details: { channel: selector.kind, version },
           });
         }
-      }
 
-      if (records.size > 0 && !records.has(version)) {
-        throw new KovaError(KOVA_ERROR_CODES.INVALID_VERSION, 'Release index pointer names a missing release.', {
-          details: { channel: selector.kind, version },
-        });
-      }
+        if (versions !== undefined && (!Array.isArray(versions) || versions.length === 0)) {
+          throw new KovaError(KOVA_ERROR_CODES.INVALID_VERSION, 'Release index has an invalid version list.', {
+            details: { channel: selector.kind },
+          });
+        }
 
-      if (selector.kind === 'nightly' && !hasKovaPrerelease(version) &&
-        !isKovaNightlyChannel(records.get(version)?.channel)) {
-        throw new KovaError(KOVA_ERROR_CODES.INVALID_VERSION, 'Release index nightly pointer names a stable release.', {
-          details: { channel: selector.kind, version },
-        });
-      }
+        if (Array.isArray(versions)) {
+          const listed = versions.map((entry) => readKovaCatalogEntryVersion(entry, 'Release index contains an invalid version.'));
 
-      return version;
+          if (!listed.includes(version)) {
+            throw new KovaError(KOVA_ERROR_CODES.INVALID_VERSION, 'Release index pointer conflicts with its version list.', {
+              details: { pointer: version, versions: listed },
+            });
+          }
+        }
+
+        if (records.size > 0 && !records.has(version)) {
+          throw new KovaError(KOVA_ERROR_CODES.INVALID_VERSION, 'Release index pointer names a missing release.', {
+            details: { channel: selector.kind, version },
+          });
+        }
+
+        if (selector.kind === 'nightly' && !hasKovaPrerelease(version) &&
+          !isKovaNightlyChannel(records.get(version)?.channel)) {
+          throw new KovaError(KOVA_ERROR_CODES.INVALID_VERSION, 'Release index nightly pointer names a stable release.', {
+            details: { channel: selector.kind, version },
+          });
+        }
+
+        return version;
+      }
     }
   }
 
@@ -1054,111 +1098,118 @@ function collectKovaReleaseRecords(catalog) {
 }
 
 function visitKovaCatalog(source, forcedVersion, records) {
-  if (source === undefined || source === null) {
-    return;
-  }
+  const stack = [{ source, forcedVersion, depth: 0 }];
+  const active = new WeakSet();
+  const maxDepth = 256;
 
-  if (typeof source === 'string') {
-    if (forcedVersion !== undefined) {
-      addKovaReleaseRecord(records, source, forcedVersion);
-      return;
-    }
+  while (stack.length > 0) {
+    const item = stack.pop();
+    const value = item.source;
 
-    const trimmed = source.trim();
-
-    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-      visitKovaCatalog(parseKovaManifestJson(source), undefined, records);
-      return;
-    }
-
-    addKovaReleaseRecord(records, source, undefined);
-    return;
-  }
-
-  if (source instanceof Map) {
-    for (const [version, value] of source) {
-      visitKovaCatalog(value, version, records);
-    }
-
-    return;
-  }
-
-  if (Array.isArray(source)) {
-    const bytes = source.reduce(
-      (total, entry) => total + (typeof entry === 'string' ? Buffer.byteLength(entry, 'utf8') : 0),
-      0,
-    );
-
-    if (bytes > KOVA_SHA256SUMS_MAX_BYTES) {
-      throw new KovaError(KOVA_ERROR_CODES.INVALID_DIGEST, 'SHA256SUMS.txt exceeds the size limit.');
-    }
-
-    for (const entry of source) {
-      visitKovaCatalog(entry, forcedVersion, records);
-    }
-
-    return;
-  }
-
-  if (!isKovaObject(source)) {
-    throw new KovaError(KOVA_ERROR_CODES.INVALID_ARGUMENT, 'Kova release index must be an object or array.');
-  }
-
-  if (forcedVersion !== undefined) {
-    addKovaReleaseRecord(records, source, forcedVersion);
-    return;
-  }
-
-  const hasCatalogContainer = ['releases', 'manifests', 'versions', 'catalog', 'index', 'preview'].some(
-    (name) => Object.hasOwn(source, name),
-  );
-
-  if (!hasCatalogContainer && (isKovaManifestShaped(source) || isKovaReleaseRecordShaped(source))) {
-    addKovaReleaseRecord(records, source, undefined);
-    return;
-  }
-
-  for (const name of ['releases', 'manifests', 'versions', 'catalog', 'index', 'preview']) {
-    if (!Object.hasOwn(source, name)) {
+    if (item.exit !== undefined) {
+      active.delete(item.exit);
       continue;
     }
 
-    const nested = typeof source[name] === 'string' ? parseKovaDocument(source[name], 'Release index') : source[name];
+    if (item.depth > maxDepth) {
+      throw new KovaError(KOVA_ERROR_CODES.INVALID_ARGUMENT, 'Kova release index exceeds the maximum nesting depth.');
+    }
 
-    if (name === 'versions' && Array.isArray(nested)) {
-      const versions = nested.map((entry) => readKovaCatalogEntryVersion(entry, 'Release index contains an invalid version.'));
-      const duplicate = versions.find((version, index) => versions.indexOf(version) !== index);
+    if (value === undefined || value === null) {
+      continue;
+    }
 
-      if (duplicate !== undefined) {
-        throw new KovaError(KOVA_ERROR_CODES.INVALID_VERSION, 'Release index contains a duplicate release version.', {
-          details: { version: duplicate },
-        });
+    if (typeof value === 'string') {
+      if (item.forcedVersion !== undefined) {
+        addKovaReleaseRecord(records, value, item.forcedVersion);
+      } else if (/^[{[]/.test(value.trim())) {
+        stack.push({ source: parseKovaManifestJson(value), forcedVersion: undefined, depth: item.depth + 1 });
+      } else {
+        addKovaReleaseRecord(records, value, undefined);
       }
+
+      continue;
     }
 
-    visitKovaCatalog(nested, undefined, records);
-  }
-
-  for (const name of ['latest', 'nightly', 'stable']) {
-    if (Object.hasOwn(source, name)) {
-      visitKovaCatalog(source[name], undefined, records);
+    if (typeof value !== 'object') {
+      throw new KovaError(KOVA_ERROR_CODES.INVALID_ARGUMENT, 'Kova release index must be an object or array.');
     }
-  }
 
-  for (const channels of [source.channels, source['dist-tags'], source.distTags]) {
-    if (isKovaObject(channels)) {
-      for (const value of Object.values(channels)) {
-        visitKovaCatalog(value, undefined, records);
+    if (active.has(value)) {
+      throw new KovaError(KOVA_ERROR_CODES.INVALID_ARGUMENT, 'Kova release index contains a cycle.');
+    }
+
+    active.add(value);
+    stack.push({ exit: value });
+
+    if (value instanceof Map) {
+      const entries = [...value.entries()];
+      for (let index = entries.length - 1; index >= 0; index -= 1) {
+        const [version, entry] = entries[index];
+        stack.push({ source: entry, forcedVersion: version, depth: item.depth + 1 });
       }
+      continue;
     }
-  }
 
-  const keys = Object.keys(source);
-  const versionKeys = keys.filter((key) => isKovaConcreteVersionText(key));
+    if (Array.isArray(value)) {
+      const bytes = value.reduce((total, entry) => total + (typeof entry === 'string' ? Buffer.byteLength(entry, 'utf8') : 0), 0);
 
-  if (versionKeys.length > 0) {
-    for (const version of versionKeys) {
-      visitKovaCatalog(source[version], version, records);
+      if (bytes > KOVA_SHA256SUMS_MAX_BYTES) {
+        throw new KovaError(KOVA_ERROR_CODES.INVALID_DIGEST, 'SHA256SUMS.txt exceeds the size limit.');
+      }
+
+      for (let index = value.length - 1; index >= 0; index -= 1) {
+        stack.push({ source: value[index], forcedVersion: item.forcedVersion, depth: item.depth + 1 });
+      }
+      continue;
+    }
+
+    if (!isKovaObject(value)) {
+      throw new KovaError(KOVA_ERROR_CODES.INVALID_ARGUMENT, 'Kova release index must be an object or array.');
+    }
+
+    if (item.forcedVersion !== undefined) {
+      addKovaReleaseRecord(records, value, item.forcedVersion);
+      continue;
+    }
+
+    const children = [];
+    const hasCatalogContainer = ['releases', 'manifests', 'versions', 'catalog', 'index', 'preview'].some((name) => Object.hasOwn(value, name));
+
+    if (!hasCatalogContainer && (isKovaManifestShaped(value) || isKovaReleaseRecordShaped(value))) {
+      addKovaReleaseRecord(records, value, undefined);
+      continue;
+    }
+
+    for (const name of ['releases', 'manifests', 'versions', 'catalog', 'index', 'preview']) {
+      if (!Object.hasOwn(value, name)) continue;
+      const nested = typeof value[name] === 'string' ? parseKovaDocument(value[name], 'Release index') : value[name];
+
+      if (name === 'versions' && Array.isArray(nested)) {
+        const versions = nested.map((entry) => readKovaCatalogEntryVersion(entry, 'Release index contains an invalid version.'));
+        const duplicate = versions.find((version, index) => versions.indexOf(version) !== index);
+        if (duplicate !== undefined) {
+          throw new KovaError(KOVA_ERROR_CODES.INVALID_VERSION, 'Release index contains a duplicate release version.', { details: { version: duplicate } });
+        }
+      }
+
+      children.push({ source: nested, forcedVersion: undefined });
+    }
+
+    for (const name of ['latest', 'nightly', 'stable']) {
+      if (Object.hasOwn(value, name)) children.push({ source: value[name], forcedVersion: undefined });
+    }
+
+    for (const channels of [value.channels, value['dist-tags'], value.distTags]) {
+      if (isKovaObject(channels)) children.push(...Object.values(channels).map((entry) => ({ source: entry, forcedVersion: undefined })));
+    }
+
+    for (const version of Object.keys(value).filter(isKovaConcreteVersionText)) {
+      children.push({ source: value[version], forcedVersion: version });
+    }
+
+    for (let index = children.length - 1; index >= 0; index -= 1) {
+      stack.push({ ...children[index], depth: item.depth + 1 });
     }
   }
 }
@@ -1308,12 +1359,12 @@ function kovaVersionMatchesSelector(version, selector) {
 
   const candidate = parseKovaSemver(version);
 
-  return Number(parts[0]) === candidate.major &&
-    Number(parts[1]) === candidate.minor &&
-    (parts.length < 3 || Number(parts[2]) === candidate.patch);
+  return BigInt(parts[0]) === BigInt(candidate.major) &&
+    BigInt(parts[1]) === BigInt(candidate.minor) &&
+    (parts.length < 3 || BigInt(parts[2]) === BigInt(candidate.patch));
 }
 
-/** @param {string} version @returns {{ major: number, minor: number, patch: number, prerelease: string[] }} */
+/** @param {string} version @returns {{ major: string, minor: string, patch: string, prerelease: string[] }} */
 function parseKovaSemver(version) {
   const match = EXACT_SEMVER_CAPTURE.exec(version);
 
@@ -1324,9 +1375,9 @@ function parseKovaSemver(version) {
   }
 
   return {
-    major: Number(match[1]),
-    minor: Number(match[2]),
-    patch: Number(match[3]),
+    major: match[1],
+    minor: match[2],
+    patch: match[3],
     prerelease: match[4] === undefined ? [] : match[4].split('.'),
   };
 }
@@ -1361,7 +1412,7 @@ function compareKovaVersions(left, right) {
     const rightNumeric = /^[0-9]+$/.test(rightIdentifier);
 
     if (leftNumeric && rightNumeric) {
-      return Number(leftIdentifier) < Number(rightIdentifier) ? -1 : 1;
+      return BigInt(leftIdentifier) < BigInt(rightIdentifier) ? -1 : 1;
     }
 
     if (leftNumeric !== rightNumeric) {
@@ -1670,7 +1721,7 @@ function appendKovaChecksumEntries(entries, source) {
 
     if (isKovaObject(value)) {
       const archive = firstKovaProperty(value, ['archive', 'filename', 'name']) ?? key;
-      const digest = firstKovaProperty(value, ['sha256', 'digest', 'checksum']);
+      const digest = readKovaAssetDigest(value);
 
       if (digest !== undefined) {
         addKovaChecksumEntry(entries, archive, digest);
