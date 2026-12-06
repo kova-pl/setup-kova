@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants, createReadStream } from 'node:fs';
-import { access, chmod, copyFile, lstat, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { access, chmod, copyFile, lstat, mkdir, mkdtemp, readFile, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { normalizeKovaDigest, parseKovaVersion, verifyKovaDigest } from './manifest.mjs';
@@ -9,6 +9,7 @@ import { KOVA_ERROR_CODES, KOVA_PLATFORMS, KovaError } from './platform.mjs';
 
 const execFileAsync = promisify(execFile);
 const INSTALL_RECORD = '.kova-install';
+const EXECUTABLE_MODE = 0o755;
 
 /** Version prefix for Kova toolchain cache keys. */
 export const KOVA_CACHE_KEY_PREFIX = 'kova-v1';
@@ -198,7 +199,7 @@ export async function atomicInstallKovaToolchain(input) {
       throw new KovaError(KOVA_ERROR_CODES.INVALID_ARGUMENT, 'Kova archive executable must be a non-empty regular file.');
     }
 
-    await chmod(executable, 0o755);
+    await chmod(executable, EXECUTABLE_MODE);
     const identity = JSON.stringify([platform.id, version?.value, digest]);
     const checksum = await sha256File(executable);
 
@@ -211,7 +212,7 @@ export async function atomicInstallKovaToolchain(input) {
     try {
       // A successful rename publishes a non-empty directory. Another writer's
       // rename cannot overwrite it, including through a path alias.
-      await rename(candidate, installDir);
+      await publishInstall(candidate, installDir);
     } catch (cause) {
       if (await hasVerifiedInstall(result, identity, checksum)) return result;
       throw new KovaError(KOVA_ERROR_CODES.INVALID_ARGUMENT, 'Could not publish the verified Kova installation.', {
@@ -244,6 +245,27 @@ export async function atomicInstallKovaToolchain(input) {
   }
 }
 
+async function publishInstall(candidate, installDir) {
+  try {
+    await rename(candidate, installDir);
+  } catch (cause) {
+    if (process.platform !== 'win32') throw cause;
+
+    // Windows rename requires a vacant destination. Nonrecursive removal
+    // preserves a directory populated by a concurrent installer.
+    let destination;
+    try {
+      destination = await lstat(installDir);
+      if (destination.isDirectory()) await rmdir(installDir);
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+    if (destination && !destination.isDirectory()) throw cause;
+
+    await rename(candidate, installDir);
+  }
+}
+
 async function hasVerifiedInstall({ installDir, executablePath }, identity, checksum) {
   const record = path.join(installDir, INSTALL_RECORD);
 
@@ -254,8 +276,11 @@ async function hasVerifiedInstall({ installDir, executablePath }, identity, chec
     if (await readFile(record, 'utf8') !== identity) return false;
 
     const executable = await lstat(executablePath);
-    if (!executable.isFile() || executable.size === 0) return false;
-    if (process.platform !== 'win32') await access(executablePath, constants.X_OK);
+    if (!executable.isFile() || executable.nlink !== 1 || executable.size === 0) return false;
+    if (process.platform !== 'win32') {
+      if ((executable.mode & 0o7777) !== EXECUTABLE_MODE) return false;
+      await access(executablePath, constants.X_OK);
+    }
 
     return await sha256File(executablePath) === checksum;
   } catch (error) {
