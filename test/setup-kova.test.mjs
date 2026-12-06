@@ -4,6 +4,7 @@ import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promise
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
+import { ReadableStream } from 'node:stream/web';
 import { promisify } from 'node:util';
 import test from 'node:test';
 import {
@@ -112,6 +113,30 @@ function makeFetch(routes) {
     return { status: route.status ?? 200, headers: route.headers ?? {}, url: route.url ?? url, body: route.body };
   };
   return { fetch, calls };
+}
+
+function streamResponse(chunks, { status = 200, headers = {}, onCancel, close = true } = {}) {
+  const values = Array.isArray(chunks) ? chunks : [chunks];
+  const body = new ReadableStream({
+    start(controller) {
+      for (const chunk of values) {
+        controller.enqueue(typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk);
+      }
+
+      if (close) controller.close();
+    },
+    cancel() {
+      onCancel?.();
+    },
+  });
+
+  return {
+    status,
+    headers,
+    body,
+    text: () => { throw new Error('response text() must not buffer streamed bytes'); },
+    arrayBuffer: () => { throw new Error('response arrayBuffer() must not buffer streamed bytes'); },
+  };
 }
 
 async function runWith(workspace, dependencies, extraEnv = {}) {
@@ -668,6 +693,282 @@ test('cache false keeps a successful temporary install and removes a failed one'
 
     assert.deepEqual(removals, [failed]);
     assert.ok(!(await stat(failed).catch(() => undefined)));
+  } finally {
+    await cleanup(workspace.root);
+  }
+});
+
+test('default transport resolves metadata and archives through the global fetch', async () => {
+  const workspace = await makeWorkspace();
+  const suppliedFetch = globalThis.fetch;
+  const archive = await writeArchive(workspace.root);
+  const release = resolvedRelease(archive.digest);
+  const apiEndpoint = `https://api.github.com/repos/kova-pl/kova/releases/tags/v${VERSION}`;
+  const manifestUrl = `https://github.com/kova-pl/kova/releases/download/v${VERSION}/manifest.json`;
+  const sumsUrl = `https://github.com/kova-pl/kova/releases/download/v${VERSION}/SHA256SUMS.txt`;
+  const calls = [];
+  const routes = new Map([
+    [apiEndpoint, streamResponse([JSON.stringify({
+      tag_name: `v${VERSION}`,
+      assets: [
+        { name: 'manifest.json', browser_download_url: manifestUrl },
+        { name: 'SHA256SUMS.txt', browser_download_url: sumsUrl },
+      ],
+    })])],
+    [manifestUrl, streamResponse([JSON.stringify(releaseManifest(archive.digest))])],
+    [sumsUrl, streamResponse([`${archive.digest}  ${archiveName()}\n`])],
+    [release.url, streamResponse([await readFile(archive.archive)])],
+  ]);
+
+  try {
+    globalThis.fetch = async (url, init) => {
+      calls.push({ url, init });
+      return routes.get(url) ?? streamResponse(['not found'], { status: 404 });
+    };
+
+    const { report } = await runWith(workspace, {});
+
+    assert.equal(report.version, VERSION);
+    assert.ok(await stat(report.executablePath).then((info) => info.isFile()));
+    assert.deepEqual(calls.map(({ url }) => url), [apiEndpoint, manifestUrl, sumsUrl, release.url]);
+  } finally {
+    globalThis.fetch = suppliedFetch;
+    await cleanup(workspace.root);
+  }
+});
+
+test('a wildcard falls back to a prerelease when no stable release matches', async () => {
+  const workspace = await makeWorkspace();
+  const version = '0.4.0-beta.1';
+  const url = `https://github.com/kova-pl/kova/releases/download/v${version}/${archiveName(version)}`;
+  const calls = [];
+
+  try {
+    const { report } = await runWith(workspace, {
+      fetch: async (requestUrl) => {
+        calls.push(requestUrl);
+        return {
+          status: 200,
+          headers: {},
+          body: JSON.stringify([{
+            tag_name: `v${version}`,
+            assets: [{ name: archiveName(version), digest: `sha256:${DIGEST}`, browser_download_url: url }],
+          }]),
+        };
+      },
+      installRelease: async ({ release }) => ({
+        ...release,
+        executablePath: path.join(workspace.cacheDir, release.version, 'kova'),
+        cacheHit: false,
+      }),
+    }, { INPUT_VERSION: '0.4.x' });
+
+    assert.equal(report.version, version);
+    assert.deepEqual(calls, ['https://api.github.com/repos/kova-pl/kova/releases?per_page=100']);
+  } finally {
+    await cleanup(workspace.root);
+  }
+});
+
+test('a manifest version must match the selected GitHub release tag', async () => {
+  const workspace = await makeWorkspace();
+  const selected = '0.4.3';
+  const mismatch = '0.4.4';
+  const manifestUrl = `https://github.com/kova-pl/kova/releases/download/v${selected}/manifest.json`;
+  let installed = false;
+
+  try {
+    await assert.rejects(runWith(workspace, {
+      fetch: async (url) => {
+        if (url.includes('/releases?per_page=100')) {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify([{
+              tag_name: `v${selected}`,
+              assets: [{ name: 'manifest.json', browser_download_url: manifestUrl }],
+            }]),
+          };
+        }
+
+        assert.equal(url, manifestUrl);
+        return { status: 200, headers: {}, body: JSON.stringify(releaseManifest(DIGEST, mismatch)) };
+      },
+      installRelease: async ({ release }) => {
+        installed = true;
+        return { ...release, executablePath: path.join(workspace.cacheDir, 'unexpected', 'kova') };
+      },
+    }, { INPUT_VERSION: 'latest' }), (error) => error.code === KOVA_ERROR_CODES.INVALID_VERSION);
+
+    assert.equal(installed, false);
+  } finally {
+    await cleanup(workspace.root);
+  }
+});
+
+test('a damaged cached executable is quarantined and a recovery install is reusable', async () => {
+  const workspace = await makeWorkspace();
+  const archive = await writeArchive(workspace.root);
+  const archiveBytes = await readFile(archive.archive);
+
+  try {
+    const first = await runWith(workspace, {
+      fetchRelease: async () => releaseManifest(archive.digest),
+      downloadArchive: async ({ archivePath }) => {
+        await writeFile(archivePath, archiveBytes);
+        return archivePath;
+      },
+    });
+    const primaryDir = path.dirname(first.report.executablePath);
+    const original = await readFile(first.report.executablePath, 'utf8');
+    const damaged = original.replace('kova', 'evil');
+
+    assert.equal(Buffer.byteLength(damaged), Buffer.byteLength(original));
+    await writeFile(first.report.executablePath, damaged);
+
+    const recovered = await runWith(workspace, {
+      fetchRelease: async () => releaseManifest(archive.digest),
+    });
+    const recoveryDir = path.dirname(recovered.report.executablePath);
+    const cacheKey = buildKovaCacheKey({ target: TARGET.id, version: VERSION, digest: archive.digest });
+
+    assert.equal(recovered.report.cacheHit, false);
+    assert.notEqual(recoveryDir, primaryDir);
+    assert.ok(path.basename(recoveryDir).startsWith(`${cacheKey}.recovery-`));
+    assert.ok(await stat(recoveryDir).then((info) => info.isDirectory()));
+    assert.equal(await stat(primaryDir).catch(() => undefined), undefined);
+
+    const reused = await runWith(workspace, {
+      fetchRelease: async () => releaseManifest(archive.digest),
+    });
+
+    assert.equal(reused.report.cacheHit, true);
+    assert.equal(reused.report.executablePath, recovered.report.executablePath);
+    assert.ok(await stat(reused.report.executablePath).then((info) => info.isFile()));
+  } finally {
+    await cleanup(workspace.root);
+  }
+});
+
+test('concurrent publishers share a verified archive without unlinking it', async () => {
+  const workspace = await makeWorkspace();
+  const archive = await writeArchive(workspace.root);
+  const archiveBytes = await readFile(archive.archive);
+  let downloads = 0;
+  let releaseDownloads;
+  const downloadsReady = new Promise((resolve) => { releaseDownloads = resolve; });
+  const downloadArchive = async ({ archivePath }) => {
+    await writeFile(archivePath, archiveBytes);
+    downloads += 1;
+    if (downloads === 2) releaseDownloads();
+    await downloadsReady;
+    return archivePath;
+  };
+
+  try {
+    const [left, right] = await Promise.all([
+      runWith(workspace, { fetchRelease: async () => releaseManifest(archive.digest), downloadArchive }),
+      runWith(workspace, { fetchRelease: async () => releaseManifest(archive.digest), downloadArchive }),
+    ]);
+    const archiveDirectory = path.join(workspace.cacheDir, 'archives');
+    const entries = await readdir(archiveDirectory);
+    const published = entries.find((entry) => !entry.endsWith('.download'));
+
+    assert.equal(left.report.executablePath, right.report.executablePath);
+    assert.ok(published);
+    assert.equal(await sha256File(path.join(archiveDirectory, published)), archive.digest);
+    assert.ok(!entries.some((entry) => entry.endsWith('.download')));
+  } finally {
+    await cleanup(workspace.root);
+  }
+});
+
+test('floating selectors follow pagination and choose the highest matching release', async () => {
+  const workspace = await makeWorkspace();
+  const firstUrl = 'https://api.github.com/repos/kova-pl/kova/releases?per_page=100';
+  const secondUrl = 'https://api.github.com/repositories/101/releases?per_page=100&page=2';
+  const calls = [];
+  const releaseRecord = (version) => ({
+    tag_name: `v${version}`,
+    assets: [{
+      name: archiveName(version),
+      digest: `sha256:${DIGEST}`,
+      browser_download_url: `https://github.com/kova-pl/kova/releases/download/v${version}/${archiveName(version)}`,
+    }],
+  });
+
+  try {
+    const { report } = await runWith(workspace, {
+      fetch: async (url) => {
+        calls.push(url);
+
+        if (url === firstUrl) {
+          return {
+            status: 200,
+            headers: { link: `<${secondUrl}>; rel="next"` },
+            body: JSON.stringify([releaseRecord('0.4.4')]),
+          };
+        }
+
+        assert.equal(url, secondUrl);
+        return { status: 200, headers: {}, body: JSON.stringify([releaseRecord('0.4.5')]) };
+      },
+      installRelease: async ({ release }) => ({
+        ...release,
+        executablePath: path.join(workspace.cacheDir, release.version, 'kova'),
+      }),
+    }, { INPUT_VERSION: '0.4.x' });
+
+    assert.equal(report.version, '0.4.5');
+    assert.deepEqual(calls, [firstUrl, secondUrl]);
+  } finally {
+    await cleanup(workspace.root);
+  }
+});
+
+test('oversized streamed metadata is cancelled as soon as the byte cap is crossed', async () => {
+  const workspace = await makeWorkspace();
+  let cancelled = false;
+  const response = streamResponse([
+    Buffer.alloc(700_000, 0x61),
+    Buffer.alloc(700_000, 0x61),
+  ], { onCancel: () => { cancelled = true; }, close: false });
+
+  try {
+    await assert.rejects(runWith(workspace, {
+      fetch: async () => response,
+    }), (error) => error.code === KOVA_ERROR_CODES.INVALID_ACTION_INPUT);
+
+    assert.equal(cancelled, true);
+  } finally {
+    await cleanup(workspace.root);
+  }
+});
+
+test('an interrupted streamed archive removes staging bytes and leaves no published archive', async () => {
+  const workspace = await makeWorkspace();
+  const archive = await writeArchive(workspace.root);
+  const partial = (await readFile(archive.archive)).subarray(0, 32);
+  const response = {
+    status: 200,
+    headers: {},
+    body: new ReadableStream({
+      start(controller) {
+        controller.enqueue(partial);
+        controller.error(new Error('archive stream interrupted'));
+      },
+    }),
+  };
+
+  try {
+    await assert.rejects(runWith(workspace, {
+      fetchRelease: async () => releaseManifest(archive.digest),
+      fetch: async () => response,
+    }), /archive stream interrupted/);
+
+    const archiveDirectory = path.join(workspace.cacheDir, 'archives');
+    const entries = await readdir(archiveDirectory);
+    assert.deepEqual(entries, []);
   } finally {
     await cleanup(workspace.root);
   }

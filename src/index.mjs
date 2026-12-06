@@ -1,7 +1,9 @@
-import { constants, createReadStream } from 'node:fs';
-import { access, copyFile, lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { constants, createReadStream, createWriteStream } from 'node:fs';
+import { access, copyFile, lstat, mkdir, readFile, readdir, rename, rm } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { pathToFileURL } from 'node:url';
 import {
   atomicInstallKovaToolchain,
@@ -55,6 +57,7 @@ const DEFAULT_GITHUB_API_URL = 'https://api.github.com';
 const GITHUB_API_VERSION = '2022-11-28';
 const MAX_RELEASE_DOCUMENT_BYTES = 1024 * 1024;
 const MAX_REDIRECTS = 5;
+const MAX_RELEASE_PAGES = 1000;
 const INSTALL_RECORD = '.kova-install';
 const CACHE_ARCHIVE_DIR = 'archives';
 const CACHE_INSTALL_DIR = 'installs';
@@ -258,6 +261,10 @@ export async function runKovaAction({ env = process.env, dependencies = {} } = {
   }
 
   let result;
+  const transport = dependencies.fetch ?? globalThis.fetch;
+  const resolvedDependencies = transport === undefined
+    ? dependencies
+    : Object.freeze({ ...dependencies, fetch: transport });
 
   if (dependencies.installToolchain !== undefined) {
     if (typeof dependencies.installToolchain !== 'function') {
@@ -266,7 +273,7 @@ export async function runKovaAction({ env = process.env, dependencies = {} } = {
 
     result = await dependencies.installToolchain({ inputs, target, env });
   } else {
-    result = await installToolchainFromRelease({ inputs, target, env, dependencies });
+    result = await installToolchainFromRelease({ inputs, target, env, dependencies: resolvedDependencies });
   }
 
   if (result?.target !== target.id) {
@@ -319,39 +326,66 @@ async function installToolchainFromRelease({ inputs, target, env, dependencies }
     version: release.version,
     digest: release.digest,
   });
+  const installsRoot = path.join(cacheDir, CACHE_INSTALL_DIR);
   const layout = {
     archivePath: path.join(cacheDir, CACHE_ARCHIVE_DIR, `${cacheKey}.${release.format}`),
-    installDir: path.join(cacheDir, CACHE_INSTALL_DIR, cacheKey),
+    installDir: path.join(installsRoot, cacheKey),
+    installsRoot,
+    cacheKey,
     temporaryRoot: inputs.cache ? undefined : cacheDir,
   };
-  const cached = await inspectCachedInstallation(layout.installDir, release, target, inputs.cache);
+  const cached = await findCachedInstallation(layout, release, target, inputs.cache);
   let installedSuccessfully = false;
 
   try {
-    const archivePath = await ensureReleaseArchive({ release, inputs, env, dependencies, layout });
-    const install = dependencies.atomicInstall ?? atomicInstallKovaToolchain;
+    const archive = await ensureReleaseArchive({ release, inputs, env, dependencies, layout });
 
-    if (typeof install !== 'function') {
-      throw new KovaError(KOVA_ERROR_CODES.INVALID_ARGUMENT, 'Kova Action atomicInstall dependency must be a function.');
+    try {
+      const install = dependencies.atomicInstall ?? atomicInstallKovaToolchain;
+
+      if (typeof install !== 'function') {
+        throw new KovaError(KOVA_ERROR_CODES.INVALID_ARGUMENT, 'Kova Action atomicInstall dependency must be a function.');
+      }
+
+      let installDir = cached?.installDir ?? await selectInstallDirectory(layout, inputs.cache);
+      let installed;
+
+      try {
+        installed = validateInstallation(await install({
+          target: release.target,
+          archivePath: archive.archivePath,
+          installDir,
+          digest: release.digest,
+          version: release.version,
+        }), target);
+      } catch (cause) {
+        if (!inputs.cache || cached === undefined) throw cause;
+
+        await quarantineInstallation(installDir);
+        installDir = createRecoveryInstallDirectory(layout);
+        installed = validateInstallation(await install({
+          target: release.target,
+          archivePath: archive.archivePath,
+          installDir,
+          digest: release.digest,
+          version: release.version,
+        }), target);
+      }
+
+      installedSuccessfully = true;
+
+      return Object.freeze({
+        version: release.version,
+        target: release.target,
+        digest: release.digest,
+        executablePath: installed.executablePath,
+        cacheHit: cached !== undefined && installed.executablePath === cached.executablePath,
+      });
+    } finally {
+      if (archive.cleanupPath !== undefined) {
+        await rm(archive.cleanupPath, { force: true });
+      }
     }
-
-    const installed = validateInstallation(await install({
-      target: release.target,
-      archivePath,
-      installDir: layout.installDir,
-      digest: release.digest,
-      version: release.version,
-    }), target);
-
-    installedSuccessfully = true;
-
-    return Object.freeze({
-      version: release.version,
-      target: release.target,
-      digest: release.digest,
-      executablePath: installed.executablePath,
-      cacheHit: cached !== undefined && installed.executablePath === cached.executablePath,
-    });
   } finally {
     if (layout.temporaryRoot !== undefined && !installedSuccessfully) {
       const remove = dependencies.removeDirectory ?? removeTemporaryDirectory;
@@ -382,13 +416,28 @@ async function resolveActionRelease({ inputs, target, env, dependencies }) {
 }
 
 function normalizeReleaseDocument(document, target, selector) {
-  let release = document;
-
   if (!isResolvedRelease(document)) {
-    release = resolveReleaseManifest(document, target.id, undefined, { selector: selector.value });
+    const release = resolveReleaseManifest(document, target.id, undefined, { selector: selector.value });
+    return validateResolvedRelease(release, target);
   }
 
-  return validateResolvedRelease(release, target, selector);
+  if (document.target !== target.id) {
+    throw new KovaError(KOVA_ERROR_CODES.INVALID_ACTION_INPUT, 'Kova resolved release target does not match the runner.');
+  }
+
+  const release = resolveReleaseManifest({
+    version: document.version,
+    assets: {
+      [target.id]: {
+        archive: document.archive,
+        sha256: document.digest,
+        url: document.url,
+      },
+    },
+    checksums: [`${document.digest}  ${document.archive}`],
+  }, target.id, undefined, { selector: selector.value });
+
+  return validateResolvedRelease(release, target);
 }
 
 function isResolvedRelease(value) {
@@ -397,7 +446,7 @@ function isResolvedRelease(value) {
     typeof value.digest === 'string' && typeof value.url === 'string' && typeof value.archive === 'string';
 }
 
-function validateResolvedRelease(value, target, selector) {
+function validateResolvedRelease(value, target) {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
     throw new KovaError(KOVA_ERROR_CODES.INVALID_ARGUMENT, 'Kova release reader must return a release object.');
   }
@@ -406,10 +455,6 @@ function validateResolvedRelease(value, target, selector) {
 
   if (version.kind !== 'exact') {
     throw new KovaError(KOVA_ERROR_CODES.INVALID_VERSION, 'Kova resolved release version must be exact.');
-  }
-
-  if (!versionMatchesSelector(version.value, selector)) {
-    throw new KovaError(KOVA_ERROR_CODES.INVALID_VERSION, 'Kova resolved release version does not match the requested version.');
   }
 
   if (value.target !== target.id) {
@@ -442,28 +487,23 @@ function validateResolvedRelease(value, target, selector) {
 }
 
 function versionMatchesSelector(version, selector) {
-  if (selector.kind === 'latest') return !hasPrerelease(version);
-  if (selector.kind === 'nightly') return hasPrerelease(version);
   if (selector.kind === 'exact') return version === selector.value;
+  if (selector.kind === 'latest' || selector.kind === 'nightly') return true;
 
   const parts = selector.value.split('.');
 
-  if (parts.length === 2 || (parts.length === 3 && parts[2] === 'x')) {
-    return !hasPrerelease(version) && version.startsWith(`${parts[0]}.${parts[1]}.`);
-  }
+  if (parts.at(-1) === 'x') parts.pop();
 
-  if (parts.length === 4 && parts[3] === 'x') {
-    return version === `${parts[0]}.${parts[1]}.${parts[2]}` ||
-      (!hasPrerelease(version) && version.startsWith(`${parts[0]}.${parts[1]}.${parts[2]}.`)) ||
-      version.startsWith(`${parts[0]}.${parts[1]}.${parts[2]}-`);
-  }
+  const candidate = parseComparableSemver(version);
 
-  return false;
+  return compareNumericText(parts[0], candidate.major) === 0 &&
+    compareNumericText(parts[1], candidate.minor) === 0 &&
+    (parts.length < 3 || compareNumericText(parts[2], candidate.patch) === 0);
 }
 
 async function fetchDefaultRelease({ inputs, target, env, dependencies }) {
   const repository = readReleaseRepository(env, dependencies.resolveReleaseRepository);
-  const transport = dependencies.fetch ?? globalThis.fetch;
+  const transport = dependencies.fetch;
 
   if (typeof transport !== 'function') {
     throw new KovaError(KOVA_ERROR_CODES.INVALID_ACTION_INPUT, 'Kova Action requires a fetch implementation.');
@@ -471,15 +511,19 @@ async function fetchDefaultRelease({ inputs, target, env, dependencies }) {
 
   const apiUrl = readGitHubApiUrl(env);
   const selector = inputs.version;
-  const endpoint = selector.kind === 'exact'
-    ? `${apiUrl}/repos/${repository}/releases/tags/v${selector.value}`
-    : `${apiUrl}/repos/${repository}/releases?per_page=100`;
-  const payload = await requestJson({
-    url: endpoint,
-    token: inputs.token,
-    transport,
-    maxBytes: MAX_RELEASE_DOCUMENT_BYTES,
-  });
+  const payload = selector.kind === 'exact'
+    ? await requestJson({
+      url: `${apiUrl}/repos/${repository}/releases/tags/v${selector.value}`,
+      token: inputs.token,
+      transport,
+      maxBytes: MAX_RELEASE_DOCUMENT_BYTES,
+    })
+    : await requestReleaseCatalog({
+      apiUrl,
+      repository,
+      token: inputs.token,
+      transport,
+    });
   const record = selectGitHubRelease(payload, selector, repository);
   const version = releaseVersionFromRecord(record);
   const checksums = new Map();
@@ -517,7 +561,7 @@ async function fetchDefaultRelease({ inputs, target, env, dependencies }) {
       throw new KovaError(KOVA_ERROR_CODES.INVALID_ARGUMENT, 'Kova release manifest must be an object.');
     }
 
-    if (manifest.version === undefined) manifest = { ...manifest, version };
+    manifest = bindManifestToRelease(manifest, version);
   }
 
   if (sumsAsset !== undefined) {
@@ -540,7 +584,109 @@ async function fetchDefaultRelease({ inputs, target, env, dependencies }) {
     };
   }
 
-  return resolveReleaseManifest(manifest, target.id, checksums, { selector: selector.value });
+  return resolveReleaseManifest(manifest, target.id, checksums, { selector: version });
+}
+
+async function requestReleaseCatalog({ apiUrl, repository, token, transport }) {
+  const records = [];
+  const visited = new Set();
+  let nextUrl = `${apiUrl}/repos/${repository}/releases?per_page=100`;
+
+  while (nextUrl !== undefined) {
+    if (visited.has(nextUrl)) {
+      throw new KovaError(KOVA_ERROR_CODES.INVALID_ACTION_INPUT, 'Kova release pagination contains a loop.');
+    }
+
+    if (visited.size >= MAX_RELEASE_PAGES) {
+      throw new KovaError(KOVA_ERROR_CODES.INVALID_ACTION_INPUT, 'Kova release pagination exceeds the page limit.');
+    }
+
+    visited.add(nextUrl);
+    const { value, response } = await requestJsonDocument({
+      url: nextUrl,
+      token,
+      transport,
+      maxBytes: MAX_RELEASE_DOCUMENT_BYTES,
+    });
+
+    if (!Array.isArray(value)) {
+      throw new KovaError(KOVA_ERROR_CODES.INVALID_ACTION_INPUT, 'Kova release catalog must be an array.');
+    }
+
+    records.push(...value);
+    nextUrl = readNextReleasePage(response, nextUrl, apiUrl, repository);
+  }
+
+  return records;
+}
+
+function readNextReleasePage(response, currentUrl, apiUrl, repository) {
+  const link = readResponseHeader(response, 'link');
+
+  if (typeof link !== 'string' || link === '') return undefined;
+
+  const match = /<([^>]+)>\s*;\s*rel="?next"?/i.exec(link);
+
+  if (match === null) return undefined;
+
+  let next;
+
+  try {
+    next = new URL(match[1], currentUrl);
+  } catch (cause) {
+    throw new KovaError(KOVA_ERROR_CODES.INVALID_ACTION_INPUT, 'Kova release pagination URL is invalid.', { cause });
+  }
+
+  const api = new URL(apiUrl);
+  const basePath = api.pathname.replace(/\/$/, '');
+  const releasesPath = `${basePath}/repos/${repository}/releases`;
+  const repositoryIdPath = new RegExp(`^${escapeRegExp(basePath)}/repositories/[0-9]+/releases/?$`);
+
+  if (next.protocol !== 'https:' || next.origin !== api.origin ||
+    (next.pathname !== releasesPath && !repositoryIdPath.test(next.pathname))) {
+    throw new KovaError(KOVA_ERROR_CODES.INVALID_ACTION_INPUT, 'Kova release pagination URL is outside the configured API.');
+  }
+
+  next.hash = '';
+  return next.href;
+}
+
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function bindManifestToRelease(manifest, version) {
+  const declared = [];
+
+  for (const name of ['version', 'tag_name', 'tag']) {
+    if (manifest[name] === undefined) continue;
+
+    const raw = manifest[name];
+    const text = typeof raw === 'string' ? raw.trim() : '';
+    const parsed = parseKovaVersion(text.startsWith('v') ? text.slice(1) : text);
+
+    if (parsed.kind !== 'exact') {
+      throw new KovaError(KOVA_ERROR_CODES.INVALID_VERSION, 'Kova release manifest version must be exact.');
+    }
+
+    if (!declared.includes(parsed.value)) declared.push(parsed.value);
+  }
+
+  if (declared.length > 1) {
+    throw new KovaError(KOVA_ERROR_CODES.INVALID_VERSION, 'Kova release manifest contains conflicting version identities.', {
+      details: { versions: declared },
+    });
+  }
+
+  if (declared.length === 0) return { ...manifest, version };
+
+  if (declared[0] !== version) {
+    throw new KovaError(KOVA_ERROR_CODES.INVALID_VERSION, 'Kova release manifest version does not match the selected release tag.', {
+      details: { selected: version, manifest: declared[0] },
+    });
+  }
+
+  return manifest;
 }
 
 function selectGitHubRelease(payload, selector, repository) {
@@ -728,10 +874,9 @@ function compareNumericText(left, right) {
 
 async function ensureReleaseArchive({ release, inputs, env, dependencies, layout }) {
   if (await fileHasDigest(layout.archivePath, release.digest)) {
-    return layout.archivePath;
+    return { archivePath: layout.archivePath };
   }
 
-  await rm(layout.archivePath, { force: true });
   await mkdir(path.dirname(layout.archivePath), { recursive: true });
   const temporary = `${layout.archivePath}.${randomUUID()}.download`;
 
@@ -753,26 +898,37 @@ async function ensureReleaseArchive({ release, inputs, env, dependencies, layout
       if (source !== temporary) {
         await copyFile(source, temporary);
       }
+
+      await verifyKovaDigest(release.digest, await hashFile(temporary));
     } else {
       const response = await requestWithRedirects({ url: release.url, token: inputs.token, transport: dependencies.fetch });
-      await writeFile(temporary, await readResponseBytes(response));
+      const digest = await writeResponseToFile(response, temporary);
+      verifyKovaDigest(release.digest, digest);
     }
 
-    await verifyKovaDigest(release.digest, await hashFile(temporary));
-
     if (await fileHasDigest(layout.archivePath, release.digest)) {
-      return layout.archivePath;
+      await rm(temporary, { force: true });
+      return { archivePath: layout.archivePath };
     }
 
     try {
       await rename(temporary, layout.archivePath);
+      return { archivePath: layout.archivePath };
     } catch (cause) {
-      if (!(await fileHasDigest(layout.archivePath, release.digest))) throw cause;
-    }
+      if (await fileHasDigest(layout.archivePath, release.digest)) {
+        await rm(temporary, { force: true });
+        return { archivePath: layout.archivePath };
+      }
 
-    return layout.archivePath;
-  } finally {
+      if (await fileHasDigest(temporary, release.digest)) {
+        return { archivePath: temporary, cleanupPath: temporary };
+      }
+
+      throw cause;
+    }
+  } catch (cause) {
     await rm(temporary, { force: true });
+    throw cause;
   }
 }
 
@@ -796,11 +952,73 @@ async function inspectCachedInstallation(installDir, release, target, cacheEnabl
       return undefined;
     }
 
-    return { executablePath, hash: await hashFile(executablePath) };
+    return { installDir, executablePath, hash: await hashFile(executablePath) };
   } catch (error) {
     if (['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(error.code)) return undefined;
     throw error;
   }
+}
+
+async function findCachedInstallation(layout, release, target, cacheEnabled) {
+  if (!cacheEnabled) return undefined;
+
+  const primary = await inspectCachedInstallation(layout.installDir, release, target, true);
+
+  if (primary !== undefined) return primary;
+
+  let entries;
+
+  try {
+    entries = await readdir(layout.installsRoot, { withFileTypes: true });
+  } catch (error) {
+    if (error.code === 'ENOENT') return undefined;
+    throw error;
+  }
+
+  const prefix = `${layout.cacheKey}.recovery-`;
+  const recoveryDirectories = entries
+    .filter((entry) => entry.isDirectory() && entry.name.startsWith(prefix))
+    .map((entry) => path.join(layout.installsRoot, entry.name))
+    .sort();
+
+  for (const installDir of recoveryDirectories) {
+    const cached = await inspectCachedInstallation(installDir, release, target, true);
+
+    if (cached !== undefined) return cached;
+  }
+
+  return undefined;
+}
+
+async function selectInstallDirectory(layout, cacheEnabled) {
+  if (!cacheEnabled) return layout.installDir;
+
+  try {
+    await lstat(layout.installDir);
+  } catch (error) {
+    if (error.code === 'ENOENT') return layout.installDir;
+    throw error;
+  }
+
+  return createRecoveryInstallDirectory(layout);
+}
+
+function createRecoveryInstallDirectory(layout) {
+  return path.join(layout.installsRoot, `${layout.cacheKey}.recovery-${randomUUID()}`);
+}
+
+async function quarantineInstallation(installDir) {
+  const quarantine = `${installDir}.invalid-${randomUUID()}`;
+
+  try {
+    await rename(installDir, quarantine);
+  } catch {
+    return;
+  }
+
+  try {
+    await rm(quarantine, { recursive: true, force: true });
+  } catch {}
 }
 
 async function accessible(file) {
@@ -859,10 +1077,15 @@ async function removeTemporaryDirectory(directory) {
 }
 
 async function requestJson({ url, token, transport, maxBytes }) {
-  const text = await requestText({ url, token, transport, maxBytes });
+  return (await requestJsonDocument({ url, token, transport, maxBytes })).value;
+}
+
+async function requestJsonDocument({ url, token, transport, maxBytes }) {
+  const response = await requestWithRedirects({ url, token, transport });
+  const text = await readResponseText(response, maxBytes);
 
   try {
-    return JSON.parse(text);
+    return { value: JSON.parse(text), response };
   } catch (cause) {
     throw new KovaError(KOVA_ERROR_CODES.INVALID_ACTION_INPUT, 'Kova release metadata is not valid JSON.', { cause });
   }
@@ -870,13 +1093,7 @@ async function requestJson({ url, token, transport, maxBytes }) {
 
 async function requestText({ url, token, transport, maxBytes }) {
   const response = await requestWithRedirects({ url, token, transport });
-  const text = await readResponseText(response);
-
-  if (Buffer.byteLength(text, 'utf8') > maxBytes) {
-    throw new KovaError(KOVA_ERROR_CODES.INVALID_ACTION_INPUT, 'Kova release metadata exceeds the size limit.');
-  }
-
-  return text;
+  return readResponseText(response, maxBytes);
 }
 
 async function requestWithRedirects({ url, token, transport }) {
@@ -917,24 +1134,29 @@ async function requestWithRedirects({ url, token, transport }) {
       const location = readResponseHeader(response, 'location');
 
       if (typeof location !== 'string' || location === '') {
+        await cancelResponseBody(response);
         throw new KovaError(KOVA_ERROR_CODES.INVALID_ACTION_INPUT, 'Kova release redirect is missing a Location header.');
       }
 
       if (redirects === MAX_REDIRECTS) {
+        await cancelResponseBody(response);
         throw new KovaError(KOVA_ERROR_CODES.INVALID_ACTION_INPUT, 'Kova release request exceeded the redirect limit.');
       }
 
+      await cancelResponseBody(response);
       current = new URL(location, current).href;
       continue;
     }
 
     if (response.status === 404) {
+      await cancelResponseBody(response);
       throw new KovaError(KOVA_ERROR_CODES.INVALID_VERSION, 'Kova release request returned 404.', {
         details: { url: current },
       });
     }
 
     if (response.status < 200 || response.status >= 300) {
+      await cancelResponseBody(response);
       throw new KovaError(KOVA_ERROR_CODES.INVALID_ACTION_INPUT, 'Kova release request failed.', {
         details: { status: response.status, url: current },
       });
@@ -946,36 +1168,110 @@ async function requestWithRedirects({ url, token, transport }) {
   throw new KovaError(KOVA_ERROR_CODES.INVALID_ACTION_INPUT, 'Kova release request exceeded the redirect limit.');
 }
 
-async function readResponseText(response) {
-  if (typeof response.text === 'function') {
-    return response.text();
+async function readResponseText(response, maxBytes) {
+  const chunks = [];
+  let bytes = 0;
+
+  for await (const chunk of readResponseChunks(response)) {
+    bytes += chunk.byteLength;
+
+    if (bytes > maxBytes) {
+      throw new KovaError(KOVA_ERROR_CODES.INVALID_ACTION_INPUT, 'Kova release metadata exceeds the size limit.');
+    }
+
+    chunks.push(chunk);
   }
 
-  if (typeof response.body === 'string') {
-    return response.body;
-  }
-
-  if (response.body instanceof Uint8Array) {
-    return Buffer.from(response.body).toString('utf8');
-  }
-
-  throw new KovaError(KOVA_ERROR_CODES.INVALID_ACTION_INPUT, 'Kova transport response has no readable text body.');
+  return Buffer.concat(chunks, bytes).toString('utf8');
 }
 
-async function readResponseBytes(response) {
-  if (typeof response.arrayBuffer === 'function') {
-    return new Uint8Array(await response.arrayBuffer());
+async function writeResponseToFile(response, file) {
+  const hash = createHash('sha256');
+
+  async function* hashingChunks() {
+    for await (const chunk of readResponseChunks(response)) {
+      hash.update(chunk);
+      yield chunk;
+    }
   }
 
-  if (typeof response.body === 'string') {
-    return Buffer.from(response.body, 'utf8');
+  await pipeline(Readable.from(hashingChunks(), { objectMode: false }), createWriteStream(file, { flags: 'wx' }));
+  return hash.digest('hex');
+}
+
+async function* readResponseChunks(response) {
+  const body = response?.body;
+
+  if (body !== undefined && body !== null) {
+    if (typeof body.getReader === 'function') {
+      const reader = body.getReader();
+      let completed = false;
+
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+
+          if (done) {
+            completed = true;
+            return;
+          }
+
+          yield responseChunkBuffer(value);
+        }
+      } finally {
+        if (!completed) {
+          try {
+            await reader.cancel();
+          } catch {}
+        }
+      }
+    }
+
+    if (typeof body[Symbol.asyncIterator] === 'function') {
+      for await (const chunk of body) yield responseChunkBuffer(chunk);
+      return;
+    }
+
+    yield responseChunkBuffer(body);
+    return;
   }
 
-  if (response.body instanceof Uint8Array) {
-    return response.body;
+  if (typeof response?.arrayBuffer === 'function') {
+    yield responseChunkBuffer(await response.arrayBuffer());
+    return;
   }
 
-  throw new KovaError(KOVA_ERROR_CODES.INVALID_ACTION_INPUT, 'Kova transport response has no readable binary body.');
+  if (typeof response?.text === 'function') {
+    yield Buffer.from(await response.text(), 'utf8');
+    return;
+  }
+
+  throw new KovaError(KOVA_ERROR_CODES.INVALID_ACTION_INPUT, 'Kova transport response has no readable body.');
+}
+
+async function cancelResponseBody(response) {
+  const body = response?.body;
+
+  if (body === undefined || body === null) return;
+
+  try {
+    if (typeof body.cancel === 'function') {
+      await body.cancel();
+    } else if (typeof body.getReader === 'function') {
+      await body.getReader().cancel();
+    } else if (typeof body.destroy === 'function') {
+      body.destroy();
+    }
+  } catch {}
+}
+
+function responseChunkBuffer(chunk) {
+  if (typeof chunk === 'string') return Buffer.from(chunk, 'utf8');
+  if (chunk instanceof Uint8Array) return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  if (ArrayBuffer.isView(chunk)) return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  if (chunk instanceof ArrayBuffer) return Buffer.from(chunk);
+
+  throw new KovaError(KOVA_ERROR_CODES.INVALID_ACTION_INPUT, 'Kova transport response returned an invalid body chunk.');
 }
 
 function readResponseHeader(response, name) {
