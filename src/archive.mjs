@@ -96,12 +96,21 @@ export async function extractKovaArchive(platform, archive, destination) {
     : new Map([[executable, archiveEntries.get(executable)]]);
 
   if (!installed.get(executable)?.size) throw invalid('missing non-empty Kova executable');
-  if (sdk && (!archiveEntries.get(`${prefix}/lib/libkeel_rt.a`)?.size ||
+  const hasRuntimeArchive = Boolean(
+    archiveEntries.get(`${prefix}/lib/libkova_rt.a`)?.size ||
+    archiveEntries.get(`${prefix}/lib/libkova_rt_core.a`)?.size ||
+    archiveEntries.get(`${prefix}/lib/libkeel_rt.a`)?.size
+  );
+  if (sdk && (!hasRuntimeArchive ||
     !archiveEntries.get(`${prefix}/std`)?.directory || !archiveEntries.get(`${prefix}/include`)?.directory)) {
     throw invalid('incomplete SDK layout');
   }
-  const obsd = `bin/keel-obsd${path.extname(platform.executable)}`;
-  const executables = new Set([executable, platform.executable, keelc, obsd]);
+  const ext = path.extname(platform.executable);
+  const kovaObsd = `bin/kova-obsd${ext}`;
+  const kovaStage1 = `bin/kova-stage1${ext}`;
+  const obsd = `bin/keel-obsd${ext}`;
+  const keelcStage1 = `bin/keelc-stage1${ext}`;
+  const executables = new Set([executable, platform.executable, kovaObsd, kovaStage1, keelc, obsd, keelcStage1]);
   for (const name of executables) {
     if (installed.has(name) && !installed.get(name)?.size) throw invalid('invalid toolchain executable');
   }
