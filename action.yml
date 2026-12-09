@@ -26,7 +26,7 @@ outputs:
   cache-hit:
     description: Whether a verified Kova toolchain installation was restored from cache.
   keelc-path:
-    description: Absolute path to the installed keelc executable, or empty when unavailable.
+    description: Legacy compatibility path to the bundled keelc shim executable, or empty when unavailable.
   sdk-dir:
     description: Absolute path to the installed toolchain root.
 runs:

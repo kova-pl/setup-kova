@@ -120,13 +120,13 @@ test('ships a compilable Kova problem matcher', () => {
 test('captures two diagnostics separated by source context', () => {
   const issues = annotate([
     'error[E0202]: type mismatch in initializer of `x`: expected i64, found String',
-    '  --> src/type-check.keel:2:18',
+    '  --> src/type-check.kova:2:18',
     '  |',
     '2 |     let x: i64 = "not a number"',
     '  |                  ^^^^^^^^^^^^^^ expected i64',
     '  = note: error[E9999]: source text is not a diagnostic header',
     'warning[W0921]: declaration annotations must occupy separate lines',
-    '  --> src/annotations.keel:8:5',
+    '  --> src/annotations.kova:8:5',
     '  |',
     '8 | @first @second fn main() {}',
     '  | ^^^^^^^^^^^^^',
@@ -138,7 +138,7 @@ test('captures two diagnostics separated by source context', () => {
       severity: 'error',
       code: 'E0202',
       message: 'type mismatch in initializer of `x`: expected i64, found String',
-      file: 'src/type-check.keel',
+      file: 'src/type-check.kova',
       line: 2,
       column: 18,
     },
@@ -146,7 +146,7 @@ test('captures two diagnostics separated by source context', () => {
       severity: 'warning',
       code: 'W0921',
       message: 'declaration annotations must occupy separate lines',
-      file: 'src/annotations.keel',
+      file: 'src/annotations.kova',
       line: 8,
       column: 5,
     },
@@ -199,7 +199,7 @@ test('does not let note or help context consume a real diagnostic', () => {
     'note: the selected target is cached',
     '  --> docs/cache.txt:7:3',
     'error[E0202]: recovered after context',
-    '  --> src/recovered.keel:2:3',
+    '  --> src/recovered.kova:2:3',
   ]);
 
   assert.deepEqual(issues, [
@@ -207,7 +207,7 @@ test('does not let note or help context consume a real diagnostic', () => {
       severity: 'error',
       code: 'E0202',
       message: 'recovered after context',
-      file: 'src/recovered.keel',
+      file: 'src/recovered.kova',
       line: 2,
       column: 3,
     },

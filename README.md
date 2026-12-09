@@ -28,8 +28,8 @@ Use `version` for an exact release or a floating selector such as `latest`, `nig
 | `token` | Optional GitHub token for release API requests. |
 
 SDK releases install the complete `bin/`, `lib/`, `std/`, and `include/` layout.
-The action adds `bin/` to `PATH`, so `kova build hello.keel` can find the bundled
-runtime and standard library, and `keelc` is available in the same directory.
+The action adds `bin/` to `PATH`, so `kova build hello.kova` can find the bundled
+runtime and standard library, and legacy `keelc` compatibility shims remain accessible when present in older archives.
 Single-binary releases continue to put the executable on `PATH`.
 
 The action exposes `version`, `target`, `digest`, and `cache-hit`. The paths below locate the installation.
@@ -37,7 +37,7 @@ The action exposes `version`, `target`, `digest`, and `cache-hit`. The paths bel
 | Output | Description |
 | --- | --- |
 | `kova-path` | Absolute path to the installed Kova executable, under `bin/` for SDK releases. |
-| `keelc-path` | Absolute path to the bundled `keelc` executable, or an empty string when unavailable. |
+| `keelc-path` | *(Legacy compatibility)* Absolute path to the bundled `keelc` shim executable, or an empty string when unavailable (omitted in `nightly` / v0.4.5+ SDKs). |
 | `sdk-dir` | Absolute path to the installed toolchain root. |
 
 ## Release Verification
