@@ -44,15 +44,7 @@ The action exposes `version`, `target`, `digest`, and `cache-hit`. The paths bel
 
 See [RELEASE_CHECKLIST.md](./RELEASE_CHECKLIST.md) for tag verification, post-release smoke testing, and rollback guidance.
 
-## License
+## Governance & Licensing
 
-Unless explicitly stated otherwise, original code in this repository is dual-licensed under either of:
-
-- [Apache License, Version 2.0](./LICENSE-APACHE)
-- [MIT License](./LICENSE-MIT)
-
-at your option (`Apache-2.0 OR MIT`). See [LICENSE](./LICENSE) for details.
-
-### Brand & Artwork Copyright
-
-The **Kova** name and logo are separately copyrighted (`All rights reserved`) and are **not** licensed under Apache-2.0 or MIT. See [TRADEMARK.md](https://github.com/kova-pl/kova/blob/main/TRADEMARK.md).
+Original Kova code and documentation are available under [Apache 2.0](./LICENSE-APACHE) or [MIT](./LICENSE-MIT) at your option (`Apache-2.0 OR MIT`). See [LICENSE](./LICENSE).
+See the [governance](https://github.com/kova-pl/.github/blob/main/GOVERNANCE.md), [contribution guide](https://github.com/kova-pl/.github/blob/main/CONTRIBUTING.md), [AI policy](https://github.com/kova-pl/.github/blob/main/AI_POLICY.md), and [trademark and brand artwork policy](https://github.com/kova-pl/.github/blob/main/TRADEMARK.md).
