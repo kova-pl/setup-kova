@@ -193,7 +193,7 @@ test('action metadata declares the Node 24 entry point and exact inputs/outputs'
   assert.equal(packageJson.name, 'setup-kova');
   assert.equal(packageJson.type, 'module');
   assert.equal(packageJson.main, 'src/index.mjs');
-  assert.equal(packageJson.engines.node, '>=20');
+  assert.equal(packageJson.engines.node, '>=24');
 });
 
 test('parseKovaActionInputs validates selectors and applies defaults', () => {

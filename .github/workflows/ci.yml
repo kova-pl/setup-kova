@@ -95,7 +95,6 @@ jobs:
 
   release-smoke:
     name: Published toolchain smoke
-    if: github.event_name == 'workflow_dispatch'
     needs: test
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -113,7 +112,7 @@ jobs:
         id: toolchain
         shell: bash
         env:
-          TOOLCHAIN_TAG: ${{ inputs.toolchain_tag }}
+          TOOLCHAIN_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.toolchain_tag || 'v0.4.5' }}
         run: |
           node --input-type=module <<'NODE'
           import { appendFile } from 'node:fs/promises';
@@ -230,3 +229,18 @@ jobs:
             `Verified Kova ${expectedVersion} for ${actualTarget} at ${executable} with SHA-256 ${digest}`,
           );
           NODE
+
+      - name: Build and run a hello-world program
+        shell: bash
+        run: |
+          kova --version
+          cat > "$RUNNER_TEMP/hello.kova" <<'KOVA'
+          package smoke.hello
+
+          pub fn main() -> i64 {
+              println("Hello from Kova!")
+              return 0
+          }
+          KOVA
+          kova build "$RUNNER_TEMP/hello.kova" -o "$RUNNER_TEMP/hello"
+          test "$("$RUNNER_TEMP/hello")" = 'Hello from Kova!'
