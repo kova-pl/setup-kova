@@ -2,7 +2,7 @@
  * Shared contract primitives for setup-kova.
  *
  * This module is intentionally dependency-free so the Action can run on the
- * Node 20 runtime without a build step. The platform table is the single
+ * Node 24 runtime without a build step. The platform table is the single
  * source of truth for target triples, archive formats, and executable names.
  */
 
@@ -44,7 +44,7 @@ export class KovaError extends Error {
  * @property {string} nodePlatform Value reported by `process.platform`.
  * @property {string} nodeArch Value reported by `process.arch`.
  * @property {string} target Canonical Kova release target identifier.
- * @property {string} triple Rust target triple used by the release build.
+ * @property {string} triple Target triple describing the released executable.
  * @property {string} archiveFormat Release archive format (`tar.gz` or `zip`).
  * @property {string} executable Name of the Kova executable in the archive.
  */
@@ -74,7 +74,7 @@ export const KOVA_PLATFORMS = Object.freeze({
     'linux-x86_64',
     'linux',
     'x64',
-    'x86_64-unknown-linux-gnu',
+    'x86_64-unknown-linux-musl',
     'tar.gz',
     'kova',
   ),
@@ -82,7 +82,7 @@ export const KOVA_PLATFORMS = Object.freeze({
     'linux-aarch64',
     'linux',
     'arm64',
-    'aarch64-unknown-linux-gnu',
+    'aarch64-unknown-linux-musl',
     'tar.gz',
     'kova',
   ),
