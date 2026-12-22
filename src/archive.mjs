@@ -248,8 +248,7 @@ async function readTarEntries(file) {
         header.subarray(157, 257).some((byte) => byte !== 0)) {
         throw invalid('TAR entry is not a regular file or directory');
       }
-      const fallback = normalizeName(headerName, directory, false);
-      const name = extended?.name === undefined ? fallback : normalizeName(extended.name, directory, false);
+      const name = normalizeName(extended?.name === undefined ? headerName : extended.name, directory, false);
       entries.push({ name, directory, size, compressedSize: size, offset, mode: tarNumber(header.subarray(100, 108)) });
       extended = undefined;
     }
