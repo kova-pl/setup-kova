@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { ReadableStream } from 'node:stream/web';
 import { promisify } from 'node:util';
+import { gzipSync } from 'node:zlib';
 import test from 'node:test';
 import {
   applyKovaActionResult,
@@ -19,6 +20,7 @@ import {
   resolveKovaCacheDir,
   runKovaAction,
 } from '../src/index.mjs';
+import { extractKovaArchive } from '../src/archive.mjs';
 import { resolveTarCommand } from '../src/cache.mjs';
 import { KOVA_ERROR_CODES, KovaError, resolveKovaTarget } from '../src/platform.mjs';
 
@@ -100,6 +102,67 @@ async function writeArchive(directory, version = VERSION) {
 async function sha256File(file) {
   const bytes = await readFile(file);
   return createHash('sha256').update(bytes).digest('hex');
+}
+
+function tarField(value, size) {
+  return Buffer.from(`${value.toString(8).padStart(size - 1, '0')}\0`, 'ascii');
+}
+
+function tarHeader(name, size, type = 0, mode = 0o644) {
+  const header = Buffer.alloc(512);
+  Buffer.from(name).copy(header, 0, 0, 100);
+  tarField(mode, 8).copy(header, 100);
+  tarField(0, 8).copy(header, 108);
+  tarField(0, 8).copy(header, 116);
+  tarField(size, 12).copy(header, 124);
+  tarField(0, 12).copy(header, 136);
+  header.fill(32, 148, 156);
+  header[156] = type;
+  Buffer.from('ustar\0').copy(header, 257);
+  Buffer.from('00').copy(header, 263);
+  Buffer.from(`${header.reduce((sum, byte) => sum + byte, 0).toString(8).padStart(6, '0')} \0`, 'ascii')
+    .copy(header, 148);
+  return header;
+}
+
+function tarEntry(name, content, type = 0, mode = 0o644) {
+  const bytes = Buffer.isBuffer(content) ? content : Buffer.from(content);
+  const padding = Buffer.alloc((512 - (bytes.length % 512)) % 512);
+  return Buffer.concat([tarHeader(name, bytes.length, type, mode), bytes, padding]);
+}
+
+function paxPathRecord(name) {
+  const body = `path=${name}\n`;
+  let length = Buffer.byteLength(body) + 2;
+  while (String(length).length + 1 + Buffer.byteLength(body) !== length) {
+    length = String(length).length + 1 + Buffer.byteLength(body);
+  }
+  return `${length} ${body}`;
+}
+
+function longTarEntry(name, content, kind) {
+  const legacyName = Buffer.from(name).subarray(0, 100).toString();
+  const extension = kind === 'gnu'
+    ? tarEntry('LongLink', `${name}\0`, 76)
+    : tarEntry('PaxHeaders.0/entry', paxPathRecord(name), 120);
+  return Buffer.concat([extension, tarEntry(legacyName, content)]);
+}
+
+async function writeLongPathArchive(directory, unsafePath) {
+  const dotPath = `${'sdk/long/'.padEnd(99, 'a')}.tail.txt`;
+  const spacePath = `${'sdk/long/'.padEnd(99, 'b')} tail.txt`;
+  const entries = [
+    tarEntry('sdk/bin/kova', '#!/bin/sh\n', 0, 0o755),
+    tarEntry('sdk/lib/libkeel_rt.a', 'runtime'),
+    tarEntry('sdk/std', '', 53),
+    tarEntry('sdk/include', '', 53),
+    longTarEntry(dotPath, 'gnu longlink', 'gnu'),
+    longTarEntry(spacePath, 'pax long path', 'pax'),
+  ];
+  if (unsafePath !== undefined) entries.push(longTarEntry(unsafePath, 'unsafe', 'gnu'));
+  const archive = path.join(directory, 'long-path.tar.gz');
+  await writeFile(archive, gzipSync(Buffer.concat([...entries, Buffer.alloc(1024)])));
+  return { archive, dotPath, spacePath };
 }
 function baseEnv(workspace, extra = {}) {
   return {
@@ -880,6 +943,38 @@ test('downloads are content-addressed, verified, and reusable on a cache hit', a
 
     assert.equal(second.report.cacheHit, true);
     assert.equal(second.report.executablePath, executable);
+  } finally {
+    await cleanup(workspace.root);
+  }
+});
+
+test('accepts long GNU LongLink and PAX paths with truncated unsafe-looking headers', async () => {
+  const workspace = await makeWorkspace();
+  const destination = path.join(workspace.root, 'install');
+  const unsafePath = `${'safe/'.padEnd(100, 's')}../escape`;
+
+  try {
+    const archive = await writeLongPathArchive(workspace.root);
+    await extractKovaArchive(TARGET, archive.archive, destination);
+
+    const dotPath = archive.dotPath.slice('sdk/'.length);
+    const spacePath = archive.spacePath.slice('sdk/'.length);
+    assert.deepEqual(await readdir(path.join(destination, 'long')), [
+      path.basename(dotPath),
+      path.basename(spacePath),
+    ]);
+    assert.equal(await readFile(path.join(destination, dotPath), 'utf8'), 'gnu longlink');
+    assert.equal(await readFile(path.join(destination, spacePath), 'utf8'), 'pax long path');
+
+    for (const [name, unsafePathValue] of [['dot-dot', `sdk/${unsafePath}`], ['absolute', '/absolute/escape']]) {
+      const unsafeDirectory = path.join(workspace.root, `unsafe-${name}`);
+      await mkdir(unsafeDirectory);
+      const unsafeArchive = await writeLongPathArchive(unsafeDirectory, unsafePathValue);
+      await assert.rejects(
+        extractKovaArchive(TARGET, unsafeArchive.archive, path.join(workspace.root, `unsafe-install-${name}`)),
+        (error) => error instanceof KovaError && error.message === 'Invalid Kova archive: unsafe entry path.',
+      );
+    }
   } finally {
     await cleanup(workspace.root);
   }
